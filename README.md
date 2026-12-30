@@ -13,28 +13,27 @@
 ### 1. Firefox (ПК и Android) — подписанный Mozilla `.xpi`
 Никакого режима разработчика и сторонних расширений вроде Tampermonkey не нужно.
 
-- **Скачать подписанный `.xpi`:** [lv-price-pro-1.0.1-firefox-signed.xpi](https://github.com/ainodalok/lv-price-pro/releases/download/v1.0.1/lv-price-pro-1.0.1-firefox-signed.xpi)
-- **Страница релизов и контрольные суммы SHA-256:** [GitHub Releases](https://github.com/ainodalok/lv-price-pro/releases)
+- **Скачать подписанный `.xpi` и свежий релиз:** [GitHub Releases](https://github.com/ainodalok/lv-price-pro/releases) (последний подписанный Firefox `.xpi`, Chromium `.zip`, `.user.js` и контрольные суммы `SHA256SUMS.txt`)
 
 **На ПК (Firefox):** просто кликни по ссылке выше — браузер сам предложит установить расширение (или сохрани файл и открой `about:addons` → ⚙ → *Установить дополнение из файла…*).
 
 **На Android (Firefox):** скачай `.xpi` → *Настройки → О Firefox* → тапни 5 раз по логотипу Firefox (откроет скрытое меню) → *Настройки → Установить дополнение из файла* → выбери `.xpi`.
 
 ### 2. Chrome / Edge / Brave / Vivaldi и браузеры на Android
-1. Скачай [lv-price-pro-1.0.1-chromium.zip](https://github.com/ainodalok/lv-price-pro/releases/download/v1.0.1/lv-price-pro-1.0.1-chromium.zip) из [Releases](https://github.com/ainodalok/lv-price-pro/releases).
+1. Скачай `lv-price-pro-*-chromium.zip` из [Releases](https://github.com/ainodalok/lv-price-pro/releases).
 2. **На ПК:** распакуй архив → открой `chrome://extensions` (или `edge://extensions`) → включи **Режим разработчика** → **Загрузить распакованное** → выбери распакованную папку.
-3. **На Android (Kiwi / Lemur / Edge Canary):** *Расширения* → *Режим разработчика* → *+ (из .zip/.crx)* → выбери `lv-price-pro-1.0.1-chromium.zip`.
+3. **На Android (Kiwi / Lemur / Edge Canary):** *Расширения* → *Режим разработчика* → *+ (из .zip/.crx)* → выбери скачанный `.zip`.
 
 ### 3. iPhone / iPad (Safari) и Tampermonkey / Violentmonkey
-1. Скачай [lv-price-pro-1.0.1.user.js](https://github.com/ainodalok/lv-price-pro/releases/download/v1.0.1/lv-price-pro-1.0.1.user.js).
-2. **Safari на iOS / iPadOS:** поставь из App Store бесплатное приложение **Userscripts**, включи его в *Настройки → Safari → Расширения* и положи файл `lv-price-pro-1.0.1.user.js` в папку скриптов.
+1. Скачай `lv-price-pro-*.user.js` из [Releases](https://github.com/ainodalok/lv-price-pro/releases).
+2. **Safari на iOS / iPadOS:** поставь из App Store бесплатное приложение **Userscripts**, включи его в *Настройки → Safari → Расширения* и положи `.user.js` в папку скриптов.
 3. **Любой браузер с Tampermonkey / Violentmonkey:** просто импортируй `.user.js`.
 
 ---
 
 ## Что умеет
 
-- **Перерисовка прямо поверх сайта:** работает на главной и страницах поиска `salidzini.lv` и `kurpirkt.lv`, не трогая страницы отзывов о магазинах (`/veikals/...`) и прочие разделы. Кнопка **«Оригинал»** в шапке мгновенно возвращает исходную страницу.
+- **Защита от Cloudflare / проверок и стены мусора:** аддон никогда не скрывает страницу проверки Cloudflare/CAPTCHA (проверяет и маркеры проверки, и наличие реального DOM сайта), мягко дозирует запросы и сразу останавливается с прямой ссылкой на страницу при лимите; если первые страницы выдачи целиком забиты дешёвыми чехлами (как на `kurpirkt.lv` по `iphone 18`), сам предлагает или выполняет серверный прыжок по цене (`?p1=` / `?cn=`) без перезагрузки.
 - **Чёрный список магазинов и панель «Кто в выдаче»:** по умолчанию уже заблокированы `joom.com` и `anete.lv`. В сайдбаре видно, кто и сколько позиций занял (`joom.com · 47`): в один клик можно оставить только выбранный магазин, скрыть на текущий поиск или отправить в вечный ЧС (с кнопкой отмены). ЧС общий для обоих сайтов, плюс есть экспорт/импорт JSON для переноса между ПК и телефоном.
 - **3 варианта отображения и настройка кол-ва на странице:** **Таблица** (ультра-компактная), **Список** и **Сетка карточек**, выбор `30 / 50 / 100 / 200 / Все` позиций на странице и автоподгрузка 1–10 страниц сайта в фоне (вместо жалких 38 товаров на страницу) + кнопка `+ ещё 4 стр.`.
 - **Hover-zoom и мобильный просмотр:** на ПК при наведении на мелкую миниатюру всплывает крупное фото с ценой (не вылезает за края экрана); на телефоне или по клику открывается просмотрщик с прямой ссылкой в магазин.
@@ -69,7 +68,8 @@
 | `src/core/tokenizer.js` | Умная токенизация (пунктуация, дроби, единицы, диакритика), извлечение SKU и вариантов запроса |
 | `src/core/queryParser.js` | Парсер Google-операторов (AST) и очистка базового запроса перед отправкой на сайт |
 | `src/core/filterEngine.js` | Фильтрация, скоринг, склейка дублей, лимит на магазин, статистика магазинов и гистограмма цен |
-| `src/core/fetcher.js` | Аккуратная same-origin подгрузка доп. страниц и вариантов написания |
+| `src/core/safety.js` | Защита от скрытия Cloudflare / Turnstile / CAPTCHA и детектор лимитов при фоновой загрузке |
+| `src/core/fetcher.js` | Аккуратная same-origin подгрузка доп. страниц, серверные прыжки по цене и остановка при ошибках/лимитах |
 | `src/core/storage.js` | Кросс-платформенное хранилище (`browser.storage.local` / `chrome.storage.local` / `GM.*` / `localStorage`) и экспорт/импорт JSON |
 | `src/adapters/salidzini.js` | Парсер DOM, пагинации, рейтингов, доставки и рекламы для `salidzini.lv` |
 | `src/adapters/kurpirkt.js` | Парсер DOM, пагинации, наличия, доставки, б/у и промо для `kurpirkt.lv` |

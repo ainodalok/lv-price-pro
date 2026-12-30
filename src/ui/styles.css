@@ -1443,6 +1443,33 @@ svg {
   gap: 10px;
 }
 
+.lvpp-junk-banner {
+  background: var(--amber-soft);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.lvpp-junk-banner.is-danger {
+  background: var(--red-soft);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+.lvpp-junk-banner-text {
+  color: var(--text);
+  flex: 1 1 280px;
+}
+.lvpp-junk-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .lvpp-muted { color: var(--text-muted); }
 .lvpp-small { font-size: 12px; }
 

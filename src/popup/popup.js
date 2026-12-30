@@ -47,16 +47,36 @@ function hasOperators(raw) {
   return /(?:^|\s)-|"|\||\bOR\b|price:|cena:|shop:|rating|cat:|\/[^/]+\/|[<>]=?\d/i.test(raw);
 }
 
+function extractMinPrice(raw) {
+  const s = String(raw || '');
+  let minP = null;
+  const rangeRe = /(?:price|cena|цена):(\d+(?:[.,]\d+)?)(?:\.\.|-)/gi;
+  let m;
+  while ((m = rangeRe.exec(s)) !== null) {
+    const v = Number(m[1].replace(',', '.'));
+    if (Number.isFinite(v) && v > 0) minP = minP == null ? v : Math.max(minP, v);
+  }
+  const gtRe = /(?:^|\s)(?:price:|cena:|цена:)?(?:>=|>)(\d+(?:[.,]\d+)?)/gi;
+  while ((m = gtRe.exec(s)) !== null) {
+    const v = Number(m[1].replace(',', '.'));
+    if (Number.isFinite(v) && v > 0) minP = minP == null ? v : Math.max(minP, v);
+  }
+  return minP != null ? Math.floor(minP) : null;
+}
+
 function openSite(site, rawQuery) {
   const raw = String(rawQuery || '').trim();
   const upstream = extractSimpleUpstream(raw) || raw;
+  const minP = extractMinPrice(raw);
   const hash = raw && hasOperators(raw) ? `#${HASH_PREFIX}${encodeURIComponent(raw)}` : '';
 
   let url;
   if (site === 'kurpirkt') {
-    url = raw ? `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(upstream)}${hash}` : 'https://www.kurpirkt.lv/';
+    const p1 = minP ? `&p1=${encodeURIComponent(minP)}` : '';
+    url = raw ? `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(upstream)}${p1}${hash}` : 'https://www.kurpirkt.lv/';
   } else {
-    url = raw ? `https://www.salidzini.lv/cena?q=${encodeURIComponent(upstream)}${hash}` : 'https://www.salidzini.lv/';
+    const cn = minP ? `&cn=${encodeURIComponent(minP)}` : '';
+    url = raw ? `https://www.salidzini.lv/cena?q=${encodeURIComponent(upstream)}${cn}${hash}` : 'https://www.salidzini.lv/';
   }
   api.tabs.create({ url });
 }

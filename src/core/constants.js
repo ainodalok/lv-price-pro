@@ -1,6 +1,6 @@
 // Default settings, presets, accessory stop-words, and constants
 
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '1.0.2';
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';
 

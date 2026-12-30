@@ -28,15 +28,16 @@ export function isLikelyAccessory(item, queryContext = '') {
   const qNorm = stripDiacritics(queryContext);
   const titleNorm = item._index ? item._index.phraseText : stripDiacritics(item.title || '');
   const catNorm = stripDiacritics(item.category || '');
+  const catTokens = new Set(catNorm.replace(/[^a-zа-я0-9]+/g, ' ').trim().split(/\s+/).filter(Boolean));
   const combined = ` ${titleNorm} ${catNorm} `;
 
   for (const sw of NORMALIZED_STOPWORDS) {
     if (qNorm && qNorm.includes(sw)) continue;
     if (sw.includes(' ')) {
-      if (combined.includes(` ${sw} `) || combined.includes(sw)) return true;
+      if (combined.includes(` ${sw} `)) return true;
     } else if (item._index?.tokens?.has(sw)) {
       return true;
-    } else if (catNorm.includes(sw)) {
+    } else if (catTokens.has(sw)) {
       return true;
     }
   }
@@ -80,12 +81,20 @@ export function applyPipeline(rawItems, state) {
   let accessoryCount = 0;
   let usedCount = 0;
   let blacklistedCount = 0;
+  let localQueryFilteredCount = 0;
+  let loadedMinPrice = Infinity;
+  let loadedMaxPrice = 0;
 
   // Step 1: Index + filter ads, accessories, used, local query operators, stock, rating
   const preShopItems = [];
   for (const raw of rawItems) {
     const item = indexItem(raw);
     const effPrice = getEffectivePrice(item, includeDeliveryInPrice);
+
+    if (!item.isSponsored && effPrice != null && effPrice > 0) {
+      if (effPrice < loadedMinPrice) loadedMinPrice = effPrice;
+      if (effPrice > loadedMaxPrice) loadedMaxPrice = effPrice;
+    }
 
     if (hideSponsored && item.isSponsored) {
       sponsoredCount++;
@@ -106,6 +115,7 @@ export function applyPipeline(rawItems, state) {
       continue;
     }
     if (parsedLocal.ast && !evaluateQuery(parsedLocal, item, effPrice)) {
+      localQueryFilteredCount++;
       continue;
     }
 
@@ -235,9 +245,12 @@ export function applyPipeline(rawItems, state) {
       accessoryCount,
       usedCount,
       blacklistedCount,
+      localQueryFilteredCount,
       duplicatesRemoved,
       collapsedByShopLimit,
       uniqueShops: shops.length,
+      loadedMinPrice: Number.isFinite(loadedMinPrice) ? loadedMinPrice : null,
+      loadedMaxPrice: loadedMaxPrice > 0 ? loadedMaxPrice : null,
     },
   };
 }

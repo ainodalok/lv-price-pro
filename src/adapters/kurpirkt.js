@@ -33,6 +33,11 @@ export const kurpirktAdapter = {
 
   detectPageType(doc, urlObj) {
     const path = urlObj.pathname || '/';
+    const hasSiteDom = Boolean(
+      doc.querySelector('form#headsearchform, input#q, input.headsearchfield, .main_container')
+    );
+    if (!hasSiteDom) return 'other';
+
     if ((path === '/' || path === '' || path === '/index.php') && !urlObj.searchParams.get('q')) {
       return 'home';
     }
@@ -55,9 +60,29 @@ export const kurpirktAdapter = {
     return Number.isFinite(p) && p >= 1 ? Math.floor(p) : 1;
   },
 
-  buildSearchUrl(query, hashPayload = '') {
-    const url = `/cena.php?q=${encodeURIComponent(query)}`;
+  getServerMinPrice(urlObj) {
+    const p1 = Number(urlObj.searchParams.get('p1') || '');
+    return Number.isFinite(p1) && p1 > 0 ? p1 : null;
+  },
+
+  buildSearchUrl(query, hashPayload = '', serverMinPrice = null) {
+    let url = `/cena.php?q=${encodeURIComponent(query)}`;
+    if (serverMinPrice != null && serverMinPrice > 0) {
+      url += `&p1=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    }
     return hashPayload ? `${url}#${hashPayload}` : url;
+  },
+
+  buildServerMinPriceUrl(minPrice, baseUrlObj) {
+    const u = new URL(baseUrlObj.href);
+    u.hash = '';
+    u.searchParams.delete('page');
+    if (minPrice != null && minPrice > 0) {
+      u.searchParams.set('p1', String(Math.floor(minPrice)));
+    } else {
+      u.searchParams.delete('p1');
+    }
+    return u.toString();
   },
 
   buildPageUrl(pageNumber, baseUrlObj) {
@@ -75,8 +100,11 @@ export const kurpirktAdapter = {
     return `${origin}/cena.php?q=${encodeURIComponent(variantQuery)}`;
   },
 
-  buildCrossSiteUrl(query, hashPayload = '') {
-    const url = `https://www.salidzini.lv/cena?q=${encodeURIComponent(query)}`;
+  buildCrossSiteUrl(query, hashPayload = '', serverMinPrice = null) {
+    let url = `https://www.salidzini.lv/cena?q=${encodeURIComponent(query)}`;
+    if (serverMinPrice != null && serverMinPrice > 0) {
+      url += `&cn=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    }
     return hashPayload ? `${url}#${hashPayload}` : url;
   },
 
@@ -210,10 +238,12 @@ export const kurpirktAdapter = {
       });
     });
 
-    // Totals & pagination
+    // Totals, price range hints & pagination
     let totalItems = items.length;
     let totalPages = 1;
     let totalShops = null;
+    let siteLowPrice = null;
+    let siteHighPrice = null;
 
     const headCount = doc.querySelector('#head_resultcount');
     if (headCount) {
@@ -221,6 +251,10 @@ export const kurpirktAdapter = {
       if (offerCount) totalItems = Number(offerCount.replace(/\s+/g, '')) || totalItems;
       const shopsMatch = (headCount.textContent || '').match(/(\d[\d\s]*)\s*veikal/i);
       if (shopsMatch) totalShops = Number(shopsMatch[1].replace(/\s+/g, '')) || null;
+      const lowEl = headCount.querySelector('[itemprop="lowPrice"]');
+      const highEl = headCount.querySelector('[itemprop="highPrice"]');
+      if (lowEl) siteLowPrice = parseEuroNumber(lowEl.textContent);
+      if (highEl) siteHighPrice = parseEuroNumber(highEl.textContent);
     }
 
     const pagingEl = doc.querySelector('.paging');
@@ -264,6 +298,8 @@ export const kurpirktAdapter = {
       totalItems,
       totalPages,
       totalShops,
+      siteLowPrice,
+      siteHighPrice,
       relatedSearches: relatedSearches.slice(0, 12),
       nativeToggles,
     };

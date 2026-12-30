@@ -189,6 +189,11 @@ export const salidziniAdapter = {
 
   detectPageType(doc, urlObj) {
     const path = urlObj.pathname || '/';
+    const hasSiteDom = Boolean(
+      doc.querySelector('form#search_form, input#q, main > article, main > .search-stats')
+    );
+    if (!hasSiteDom) return 'other';
+
     if (path === '/' || path === '') {
       // Homepage has #search_form and no main > article
       if (!doc.querySelector('main > article')) return 'home';
@@ -224,9 +229,29 @@ export const salidziniAdapter = {
     return 1;
   },
 
-  buildSearchUrl(query, hashPayload = '') {
-    const url = `/cena?q=${encodeURIComponent(query)}`;
+  getServerMinPrice(urlObj) {
+    const cn = Number(urlObj.searchParams.get('cn') || '');
+    return Number.isFinite(cn) && cn > 0 ? cn : null;
+  },
+
+  buildSearchUrl(query, hashPayload = '', serverMinPrice = null) {
+    let url = `/cena?q=${encodeURIComponent(query)}`;
+    if (serverMinPrice != null && serverMinPrice > 0) {
+      url += `&cn=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    }
     return hashPayload ? `${url}#${hashPayload}` : url;
+  },
+
+  buildServerMinPriceUrl(minPrice, baseUrlObj) {
+    const u = new URL(baseUrlObj.href);
+    u.hash = '';
+    u.searchParams.delete('offset');
+    if (minPrice != null && minPrice > 0) {
+      u.searchParams.set('cn', String(Math.floor(minPrice)));
+    } else {
+      u.searchParams.delete('cn');
+    }
+    return u.toString();
   },
 
   buildPageUrl(pageNumber, baseUrlObj) {
@@ -244,8 +269,11 @@ export const salidziniAdapter = {
     return `${origin}/cena?q=${encodeURIComponent(variantQuery)}`;
   },
 
-  buildCrossSiteUrl(query, hashPayload = '') {
-    const url = `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(query)}`;
+  buildCrossSiteUrl(query, hashPayload = '', serverMinPrice = null) {
+    let url = `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(query)}`;
+    if (serverMinPrice != null && serverMinPrice > 0) {
+      url += `&p1=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    }
     return hashPayload ? `${url}#${hashPayload}` : url;
   },
 
@@ -298,7 +326,13 @@ export const salidziniAdapter = {
       const delivery = parseDelivery(productLink.querySelector('div.delivery'));
 
       const isRecommended = productLink.classList.contains('recommended');
-      const isUsed = /\blietot[as]\b|\bused\b|\brefurbished\b|\batjaunot[as]\b/i.test(title);
+      const hasUsedBadge = Array.from(titleEl?.querySelectorAll('b, span') || []).some((el) =>
+        /^lietot/i.test((el.textContent || '').trim())
+      );
+      const isUsed = hasUsedBadge || /\blietot[as]\b|\bused\b|\brefurbished\b|\batjaunot[as]\b/i.test(title);
+      if (isUsed && !badges.some((b) => b.label === 'Lietots')) {
+        badges.push({ label: 'Lietots', title: 'Lietota prece (б/у)', tone: 'danger' });
+      }
 
       // Extract itemid if present for stable unique ID
       const itemIdMatch = href.match(/[?&](?:itemid|id)=([^&]+)/i);

@@ -3,7 +3,8 @@
 import { kurpirktAdapter } from '../src/adapters/kurpirkt.js';
 import { salidziniAdapter } from '../src/adapters/salidzini.js';
 import { applyPipeline } from '../src/core/filterEngine.js';
-import { evaluateQuery, extractUpstreamQuery, parseQuery } from '../src/core/queryParser.js';
+import { evaluateQuery, extractMinPriceFromQuery, extractUpstreamQuery, parseQuery } from '../src/core/queryParser.js';
+import { isChallengeDocument } from '../src/core/safety.js';
 import { buildSearchIndex, extractSkus, generateQueryVariants } from '../src/core/tokenizer.js';
 
 export function runAllTests() {
@@ -213,7 +214,7 @@ export function runAllTests() {
   test('KurPirkt live HTML parser: regular, Ieskaties promo, Lietots used, stock, delivery, pagination', () => {
     const html = `<!doctype html><html><body>
       <div class="main_container">
-        <div id="head_resultcount">Atrastas: <span itemprop="offerCount">817</span> preces <b>50</b> veikalos</div>
+        <div id="head_resultcount">Atrastas: <span itemprop="offerCount">817</span> preces <b>50</b> veikalos Cena no <b><span itemprop="lowPrice">225.00</span> €</b> līdz <b><span itemprop="highPrice">2492.00</span> €</b></div>
         <div class="precebloks">
           <div><img src="/img/ieskaties2.png"></div>
           <div class="oneproduct regularblock" style="background:#fffff8;">
@@ -225,7 +226,7 @@ export function runAllTests() {
             <div class="shop">
               <div class="campaignname"><a href="/out.php?pid=1683620914">kSenukai.lv </a></div>
             </div>
-            <div class="campaignprice">415.88 €</div>
+            <div class="campaignprice">3099.00 €*</div>
           </div>
         </div>
         <div class="precebloks" itemprop="offers" itemscope itemtype="http://schema.org/Offer">
@@ -250,10 +251,35 @@ export function runAllTests() {
     const parsed = kurpirktAdapter.parseDocument(doc, 'https://www.kurpirkt.lv/cena.php?q=kingston');
     assert(parsed.items.length === 2, `Expected 2 items, got ${parsed.items.length}`);
     assert(parsed.totalItems === 817 && parsed.totalPages === 21, `Pagination mismatch: ${parsed.totalItems}/${parsed.totalPages}`);
-    assert(parsed.items[0].isSponsored === true && parsed.items[0].shop === 'kSenukai.lv' && parsed.items[0].price === 415.88, 'Promo parse mismatch');
+    assert(parsed.siteLowPrice === 225 && parsed.siteHighPrice === 2492, `Site price bounds mismatch: ${parsed.siteLowPrice}/${parsed.siteHighPrice}`);
+    assert(parsed.items[0].isSponsored === true && parsed.items[0].shop === 'kSenukai.lv' && parsed.items[0].price === 3099, 'Promo parse mismatch');
     const reg = parsed.items[1];
     assert(reg.isSponsored === false && reg.isUsed === true && reg.price === 195.99, 'Regular/used parse mismatch');
     assert(reg.shop === 'Electrobase.lv' && reg.inStock === true && reg.deliveryCost === 2.5, 'Shop/stock/delivery mismatch');
+  });
+
+  test('Server min price extraction from query operators', () => {
+    assert(extractMinPriceFromQuery('iphone 18 price:500..2000') === 500, 'Should extract 500 from price:500..2000');
+    assert(extractMinPriceFromQuery('iphone 18 >800 -case') === 800, 'Should extract 800 from >800');
+    assert(extractMinPriceFromQuery('iphone 18 <300') === null, 'Upper bound only should return null');
+    assert(extractMinPriceFromQuery('iphone 18 -price:500..900') === null, 'Negated price range should return null');
+  });
+
+  test('Cloudflare / CAPTCHA challenge pages are NEVER hidden by adapters or safety guard', () => {
+    const cfHtml = `<!doctype html><html><head><title>Just a moment...</title></head><body><div id="challenge-running">Verify you are human</div><div class="cf-turnstile"></div></body></html>`;
+    const cfDoc = new DOMParser().parseFromString(cfHtml, 'text/html');
+    assert(isChallengeDocument(cfDoc) === true, 'Cloudflare page MUST be detected as challenge');
+    assert(
+      kurpirktAdapter.detectPageType(cfDoc, new URL('https://www.kurpirkt.lv/cena.php?q=iphone+17')) === 'other',
+      'KurPirkt adapter MUST return other on Cloudflare page at /cena.php'
+    );
+    assert(
+      salidziniAdapter.detectPageType(cfDoc, new URL('https://www.salidzini.lv/iphone-17')) === 'other',
+      'Salidzini adapter MUST return other on Cloudflare page'
+    );
+    const normalHtml = `<!doctype html><html><head><title>iPhone 17 - KurPirkt.lv</title></head><body><form id="headsearchform"><input id="q"></form><div class="main_container"></div></body></html>`;
+    const normalDoc = new DOMParser().parseFromString(normalHtml, 'text/html');
+    assert(isChallengeDocument(normalDoc) === false, 'Normal site page must NOT trigger challenge guard');
   });
 
   const passed = results.filter((r) => r.pass).length;

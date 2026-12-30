@@ -8,7 +8,7 @@ import {
 } from '../core/constants.js';
 import { PageLoader } from '../core/fetcher.js';
 import { applyPipeline } from '../core/filterEngine.js';
-import { extractUpstreamQuery, parseQuery } from '../core/queryParser.js';
+import { extractMinPriceFromQuery, extractUpstreamQuery, parseQuery } from '../core/queryParser.js';
 import {
   exportSettingsJson,
   loadSettings,
@@ -105,6 +105,9 @@ export class LvPriceProApp {
     this.totalUpstreamItems = initialParsed?.totalItems || this.rawItems.length;
     this.totalUpstreamPages = initialParsed?.totalPages || 1;
     this.totalUpstreamShops = initialParsed?.totalShops || null;
+    this.siteLowPrice = initialParsed?.siteLowPrice ?? null;
+    this.siteHighPrice = initialParsed?.siteHighPrice ?? null;
+    this.serverMinPrice = adapter.getServerMinPrice ? adapter.getServerMinPrice(this.urlObj) : null;
     this.relatedSearches = initialParsed?.relatedSearches || [];
     this.nativeToggles = initialParsed?.nativeToggles || [];
 
@@ -115,7 +118,7 @@ export class LvPriceProApp {
 
     this.settings = null;
     this.localQuery = readInitialLocalFilter();
-    this.priceMin = null;
+    this.priceMin = this.serverMinPrice;
     this.priceMax = null;
     this.shopSearch = '';
     this.sessionHiddenShops = [];
@@ -125,6 +128,9 @@ export class LvPriceProApp {
     this.loadStatus = '';
     this.loadProgress = 0;
     this.variantsFetched = [];
+    this.autoRescued = false;
+    this.fetchWarning = null;
+    this.serverPageCapReached = false;
 
     this.hostEl = null;
     this.shadow = null;
@@ -225,6 +231,7 @@ export class LvPriceProApp {
 
     const parsed = parseQuery(raw);
     const upstream = extractUpstreamQuery(raw) || raw;
+    const serverMin = extractMinPriceFromQuery(raw);
     const extraFilter = parsed.hasOperators ? raw : '';
 
     if (extraFilter) {
@@ -241,8 +248,8 @@ export class LvPriceProApp {
     const hash = encodeHashFilter(extraFilter);
     const url =
       targetSite === 'other'
-        ? this.adapter.buildCrossSiteUrl(upstream, hash)
-        : this.adapter.buildSearchUrl(upstream, hash);
+        ? this.adapter.buildCrossSiteUrl(upstream, hash, serverMin)
+        : this.adapter.buildSearchUrl(upstream, hash, serverMin);
 
     window.location.href = url;
   }
@@ -656,10 +663,19 @@ export class LvPriceProApp {
         h(
           'div',
           { className: 'lvpp-price-inputs' },
-          h('input', { type: 'number', step: 'any', min: '0', className: 'lvpp-num-input', id: 'lvpp-price-min', placeholder: 'От €' }),
+          h('input', {
+            type: 'number',
+            step: 'any',
+            min: '0',
+            className: 'lvpp-num-input',
+            id: 'lvpp-price-min',
+            value: this.priceMin != null ? String(this.priceMin) : '',
+            placeholder: 'От €',
+          }),
           h('span', { className: 'lvpp-muted' }, '–'),
           h('input', { type: 'number', step: 'any', min: '0', className: 'lvpp-num-input', id: 'lvpp-price-max', placeholder: 'До €' })
-        )
+        ),
+        h('div', { id: 'lvpp-server-price-mount' })
       ),
       ratingPanel,
       h(
@@ -758,6 +774,8 @@ export class LvPriceProApp {
         ),
         h('div', { className: 'lvpp-progress-bar', id: 'lvpp-progress-bar' }, h('div', { className: 'lvpp-progress-fill', id: 'lvpp-progress-fill' }))
       ),
+      h('div', { id: 'lvpp-fetch-warning-mount' }),
+      h('div', { id: 'lvpp-junk-banner-mount' }),
       h('div', { id: 'lvpp-pagination-top' }),
       h('div', { id: 'lvpp-results-mount' }),
       h('div', { id: 'lvpp-pagination-bottom' }),
@@ -864,7 +882,8 @@ export class LvPriceProApp {
     this.shadow.querySelector('[data-action="jump-other-site"]')?.addEventListener('click', () => {
       const q = mainInput?.value?.trim() || this.baseQuery;
       const hash = encodeHashFilter(this.localQuery);
-      const url = this.adapter.buildCrossSiteUrl(extractUpstreamQuery(q) || q, hash);
+      const minP = this.priceMin || extractMinPriceFromQuery(this.localQuery) || this.serverMinPrice;
+      const url = this.adapter.buildCrossSiteUrl(extractUpstreamQuery(q) || q, hash, minP);
       if (this.localQuery) {
         try {
           window.sessionStorage.setItem(HANDOFF_KEY, JSON.stringify({ filter: this.localQuery, ts: Date.now() }));
@@ -937,6 +956,12 @@ export class LvPriceProApp {
       this.refreshView();
     };
     pMin?.addEventListener('input', onPriceChange);
+    pMin?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && this.priceMin != null && this.priceMin > 0) {
+        e.preventDefault();
+        this.jumpToServerMinPrice(this.priceMin);
+      }
+    });
     pMax?.addEventListener('input', onPriceChange);
     this.shadow.getElementById('lvpp-price-reset')?.addEventListener('click', () => {
       this.priceMin = null;
@@ -944,7 +969,11 @@ export class LvPriceProApp {
       if (pMin) pMin.value = '';
       if (pMax) pMax.value = '';
       this.currentPage = 1;
-      this.refreshView();
+      if (this.serverMinPrice != null) {
+        this.jumpToServerMinPrice(0);
+      } else {
+        this.refreshView();
+      }
     });
 
     // Histogram bar clicks + accessory-killer cut pill
@@ -1182,23 +1211,286 @@ export class LvPriceProApp {
 
   async startAutoPreload() {
     const targetPages = Math.min(this.settings.autoLoadPages || 1, this.totalUpstreamPages);
-    if (targetPages <= 1) {
-      this.renderLoaderControls();
-      return;
-    }
     const pages = [];
     for (let p = 1; p <= targetPages; p++) {
       if (!this.loader.loadedPages.has(p)) pages.push(p);
     }
     if (pages.length > 0) {
       await this.loadUpstreamPages(pages);
+    } else {
+      this.renderLoaderControls();
     }
+
+    // Smart Auto-Rescue: if initial preload yielded 0 visible items (e.g. KurPirkt "iphone 18"
+    // where pages 1-4 are 100% €1 cases), automatically punch through the junk wall!
+    await this.maybeAutoRescueEmpty();
+  }
+
+  async maybeAutoRescueEmpty() {
+    if (this.autoRescued || this.pageType !== 'results' || !this.lastPipeline) return;
+    const st = this.lastPipeline.stats;
+    if (st.totalVisible > 0) return;
+    this.autoRescued = true;
+
+    const queryMin = extractMinPriceFromQuery(this.localQuery);
+    const desiredMin = Math.max(this.priceMin || 0, queryMin || 0);
+
+    // 1. User asked for a min price above what's loaded -> jump directly on server!
+    if (desiredMin > 0 && (st.loadedMaxPrice == null || desiredMin > st.loadedMaxPrice) && desiredMin !== this.serverMinPrice) {
+      this.showToast(`На первых страницах цены ниже ${desiredMin} € — загружаем с сервера от ${desiredMin} €...`);
+      await this.jumpToServerMinPrice(desiredMin);
+      return;
+    }
+
+    // 2. Site reports a real product floor (KurPirkt lowPrice) way above loaded cheap accessories -> jump!
+    if (
+      this.siteLowPrice != null &&
+      this.siteLowPrice >= 40 &&
+      (st.loadedMaxPrice == null || st.loadedMaxPrice < this.siteLowPrice * 0.85) &&
+      (this.serverMinPrice == null || this.serverMinPrice < Math.floor(this.siteLowPrice))
+    ) {
+      const jump = Math.floor(this.siteLowPrice);
+      this.showToast(`Первые страницы забиты мелочью (< ${jump} €) — подгружаем с сервера от ${jump} €...`);
+      await this.jumpToServerMinPrice(jump);
+      return;
+    }
+
+    // 3. Otherwise dig up to 4 more pages stopping early as soon as results appear
+    await this.digUntilFound(4, 10);
+  }
+
+  /**
+   * Switch upstream URL to server-side minimum price (?p1=X on KurPirkt / ?cn=X on Salidzini)
+   * and fetch pages starting directly at that price without full page reload.
+   */
+  async jumpToServerMinPrice(minPrice) {
+    if (!this.adapter.buildServerMinPriceUrl) return;
+    const cleanMin = minPrice != null && Number(minPrice) > 0 ? Math.floor(Number(minPrice)) : null;
+    const newUrl = this.adapter.buildServerMinPriceUrl(cleanMin, this.urlObj);
+
+    this.urlObj = new URL(newUrl);
+    this.serverMinPrice = cleanMin;
+    this.priceMin = cleanMin;
+    const pMinEl = this.shadow.getElementById('lvpp-price-min');
+    if (pMinEl) pMinEl.value = cleanMin != null ? String(cleanMin) : '';
+    this.currentPage = 1;
+
+    // Reflect updated URL in browser bar (preserving local #lvpp=... filter hash)
+    try {
+      const hash = encodeHashFilter(this.localQuery);
+      window.history.replaceState(null, '', hash ? `${newUrl}#${hash}` : newUrl);
+    } catch {
+      // ignore
+    }
+
+    this.loader.setBaseUrl(newUrl);
+
+    const bar = this.shadow.getElementById('lvpp-progress-bar');
+    const fill = this.shadow.getElementById('lvpp-progress-fill');
+    bar?.classList.add('is-active');
+
+    let newTotalPages = 1;
+    this.serverPageCapReached = false;
+    this.fetchWarning = null;
+    this.renderFetchWarning();
+    // Step 1: Fetch page 1 at new server min price
+    const step1 = await this.loader.loadPages(
+      [1],
+      (parsed) => {
+        if (parsed.items?.length) {
+          this.rawItems.push(...parsed.items);
+        }
+        newTotalPages = parsed.totalPages || 1;
+        this.totalUpstreamPages = newTotalPages;
+        if (parsed.totalItems) this.totalUpstreamItems = parsed.totalItems;
+        this.refreshView();
+      },
+      (prog) => {
+        this.loadStatus = cleanMin ? `Загрузка с сервера от ${cleanMin} €...` : 'Загрузка с сервера...';
+        if (fill) fill.style.width = `${Math.max(25, Math.round((prog.current / Math.max(1, prog.total)) * 50))}%`;
+        this.renderLoaderControls();
+      },
+      (err) => this.handleFetchError(err)
+    );
+
+    // Step 2: Fetch up to 2 extra pages at this server min price if available
+    const extraCount = step1?.stoppedByError ? 1 : Math.min(newTotalPages, Math.max(2, Math.min(3, this.settings.autoLoadPages || 3)));
+    const morePages = [];
+    for (let p = 2; p <= extraCount; p++) morePages.push(p);
+    if (morePages.length > 0) {
+      await this.loadUpstreamPages(morePages);
+    } else {
+      bar?.classList.remove('is-active');
+      this.loadStatus = '';
+      this.renderLoaderControls();
+    }
+  }
+
+  /**
+   * Auto-dig forward through remaining upstream pages until at least `targetVisible`
+   * matching items survive active filters (or `maxExtraPages` pages are scanned).
+   */
+  async digUntilFound(maxExtraPages = 6, targetVisible = 15) {
+    const remaining = [];
+    for (let p = 1; p <= this.totalUpstreamPages; p++) {
+      if (!this.loader.loadedPages.has(p)) remaining.push(p);
+    }
+    const batch = remaining.slice(0, maxExtraPages);
+    if (batch.length === 0) return;
+
+    const bar = this.shadow.getElementById('lvpp-progress-bar');
+    const fill = this.shadow.getElementById('lvpp-progress-fill');
+    bar?.classList.add('is-active');
+
+    let scanned = 0;
+    for (const pageNum of batch) {
+      const res = await this.loader.loadPages(
+        [pageNum],
+        (parsed) => {
+          if (parsed.items?.length) this.rawItems.push(...parsed.items);
+          if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) this.totalUpstreamPages = parsed.totalPages;
+          this.refreshView();
+        },
+        () => {
+          this.loadStatus = `Ищем дальше: стр. ${pageNum} (${scanned + 1}/${batch.length})...`;
+          if (fill) fill.style.width = `${Math.round(((scanned + 1) / batch.length) * 100)}%`;
+          this.renderLoaderControls();
+        },
+        (err) => this.handleFetchError(err)
+      );
+      if (res?.stoppedByError || res?.reachedEnd) break;
+      scanned++;
+      if ((this.lastPipeline?.stats?.totalVisible || 0) >= targetVisible) {
+        this.showToast(`Нашли ${this.lastPipeline.stats.totalVisible} товаров на стр. ${pageNum}!`);
+        break;
+      }
+    }
+
+    bar?.classList.remove('is-active');
+    this.loadStatus = '';
+    this.renderLoaderControls();
+  }
+
+  computePriceJumpSuggestions() {
+    const st = this.lastPipeline?.stats;
+    const floor = Math.max(st?.loadedMaxPrice || 0, this.serverMinPrice || 0);
+    const jumps = [];
+
+    const roundNice = (v) => {
+      if (v <= 50) return Math.ceil(v / 10) * 10;
+      if (v <= 300) return Math.ceil(v / 25) * 25;
+      if (v <= 1000) return Math.ceil(v / 50) * 50;
+      return Math.ceil(v / 100) * 100;
+    };
+
+    if (this.siteLowPrice != null && this.siteHighPrice != null && this.siteHighPrice > floor) {
+      const candidates = [
+        Math.floor(this.siteLowPrice),
+        roundNice(this.siteLowPrice + (this.siteHighPrice - this.siteLowPrice) * 0.22),
+        roundNice(this.siteLowPrice + (this.siteHighPrice - this.siteLowPrice) * 0.45),
+      ];
+      for (const c of candidates) {
+        if (c > floor + 5 && c < this.siteHighPrice && !jumps.includes(c)) jumps.push(c);
+      }
+    } else if (floor > 0 && floor < 200) {
+      for (const c of [roundNice(Math.max(50, floor * 2)), roundNice(Math.max(150, floor * 5)), roundNice(Math.max(400, floor * 12))]) {
+        if (c > floor + 5 && !jumps.includes(c)) jumps.push(c);
+      }
+    }
+    return jumps.slice(0, 3);
+  }
+
+  handleFetchError(err) {
+    if (!err) return;
+    this.fetchWarning = err;
+    if (err.isPageCap && err.pageNum) {
+      this.serverPageCapReached = true;
+      this.totalUpstreamPages = Math.min(this.totalUpstreamPages, Math.max(1, err.pageNum - 1));
+    }
+    this.renderFetchWarning();
+    this.renderLoaderControls();
+  }
+
+  renderFetchWarning() {
+    const mount = this.shadow.getElementById('lvpp-fetch-warning-mount');
+    if (!mount) return;
+    const w = this.fetchWarning;
+    if (!w) {
+      mountChildren(mount);
+      return;
+    }
+
+    const isChallenge = Boolean(w.isChallenge);
+    const title = isChallenge
+      ? `🛡 Сайт запросил проверку безопасности / лимит запросов на стр. ${w.pageNum || '?'} (${w.message})`
+      : `⚠ ${w.message}`;
+    const hint = isChallenge
+      ? 'Фоновая подгрузка остановлена. Открой страницу в новой вкладке, пройди проверку (аддон её не скроет), затем нажми «Повторить».'
+      : w.isPageCap
+        ? 'Дальше сайт больше не отдаёт товары. Используй фильтр «От € с сервера», чтобы пропустить дешёвые страницы и увидеть дорогие товары.'
+        : 'Попробуй чуть позже или открой страницу напрямую.';
+
+    mountChildren(
+      mount,
+      h(
+        'div',
+        { className: `lvpp-junk-banner ${isChallenge ? 'is-danger' : ''}` },
+        h('div', { className: 'lvpp-junk-banner-text' }, h('b', null, title), ' — ', hint),
+        h(
+          'div',
+          { className: 'lvpp-junk-banner-actions' },
+          w.url && !w.isPageCap
+            ? h(
+                'a',
+                {
+                  className: 'lvpp-btn lvpp-btn-sm lvpp-btn-primary',
+                  style: { height: '28px' },
+                  href: w.url,
+                  target: '_blank',
+                  rel: 'noopener',
+                },
+                `Открыть стр. ${w.pageNum || ''} ↗`
+              )
+            : null,
+          w.pageNum && !w.isPageCap
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lvpp-btn lvpp-btn-sm',
+                  onClick: () => {
+                    const p = w.pageNum;
+                    this.fetchWarning = null;
+                    this.renderFetchWarning();
+                    this.loadUpstreamPages([p]);
+                  },
+                },
+                'Повторить'
+              )
+            : null,
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'lvpp-btn lvpp-btn-sm',
+              onClick: () => {
+                this.fetchWarning = null;
+                this.renderFetchWarning();
+              },
+            },
+            '✕'
+          )
+        )
+      )
+    );
   }
 
   async loadUpstreamPages(pageNumbers) {
     const bar = this.shadow.getElementById('lvpp-progress-bar');
     const fill = this.shadow.getElementById('lvpp-progress-fill');
     bar?.classList.add('is-active');
+    this.fetchWarning = null;
+    this.renderFetchWarning();
 
     await this.loader.loadPages(
       pageNumbers,
@@ -1206,7 +1498,7 @@ export class LvPriceProApp {
         if (parsed.items?.length) {
           this.rawItems.push(...parsed.items);
         }
-        if (parsed.totalPages > this.totalUpstreamPages) {
+        if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) {
           this.totalUpstreamPages = parsed.totalPages;
         }
         if (parsed.totalItems > this.totalUpstreamItems) {
@@ -1220,7 +1512,8 @@ export class LvPriceProApp {
         this.loadProgress = pct;
         if (fill) fill.style.width = `${pct}%`;
         this.renderLoaderControls();
-      }
+      },
+      (err) => this.handleFetchError(err)
     );
 
     bar?.classList.remove('is-active');
@@ -1291,12 +1584,108 @@ export class LvPriceProApp {
 
     this.renderQuickChips();
     this.renderHistogram();
+    this.renderServerPriceControl();
+    this.renderJunkBanner();
     this.renderShopList();
     this.renderToolbarStats();
     this.renderLoaderControls();
     this.renderResultsList();
     this.renderRelated();
     this.updateBadges();
+  }
+
+  renderServerPriceControl() {
+    const mount = this.shadow.getElementById('lvpp-server-price-mount');
+    if (!mount || !this.lastPipeline) return;
+
+    const nodes = [];
+    const st = this.lastPipeline.stats;
+
+    if (this.priceMin != null && this.priceMin > 0 && Math.floor(this.priceMin) !== this.serverMinPrice) {
+      const isAboveLoaded = st.loadedMaxPrice != null && this.priceMin > st.loadedMaxPrice;
+      nodes.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `lvpp-btn lvpp-btn-sm ${isAboveLoaded ? 'lvpp-btn-primary' : 'lvpp-btn-active'}`,
+            style: { width: '100%', marginTop: '8px', height: '30px' },
+            title: 'Перезапросить выдачу прямо с сервера сайта, пропустив дешёвые страницы',
+            onClick: () => this.jumpToServerMinPrice(this.priceMin),
+          },
+          `🚀 Загрузить с сервера от ${Math.floor(this.priceMin)} €`
+        )
+      );
+    }
+
+    if (this.serverMinPrice != null) {
+      nodes.push(
+        h(
+          'div',
+          {
+            className: 'lvpp-small lvpp-muted',
+            style: { marginTop: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' },
+          },
+          h('span', null, `Сервер: от ${this.serverMinPrice} €`),
+          h(
+            'button',
+            { type: 'button', className: 'lvpp-link-btn', onClick: () => this.jumpToServerMinPrice(0) },
+            'Снять'
+          )
+        )
+      );
+    }
+
+    mountChildren(mount, nodes);
+  }
+
+  renderJunkBanner() {
+    const mount = this.shadow.getElementById('lvpp-junk-banner-mount');
+    if (!mount || !this.lastPipeline) return;
+    const st = this.lastPipeline.stats;
+
+    // Show smart jump banner when loaded pages are stuck in cheap accessories well below site's own lowPrice
+    const trappedInCheap =
+      st.totalVisible > 0 &&
+      this.siteLowPrice != null &&
+      this.siteLowPrice >= 40 &&
+      st.loadedMaxPrice != null &&
+      st.loadedMaxPrice < this.siteLowPrice * 0.85;
+
+    if (!trappedInCheap) {
+      mountChildren(mount);
+      return;
+    }
+
+    const jumps = this.computePriceJumpSuggestions();
+    mountChildren(
+      mount,
+      h(
+        'div',
+        { className: 'lvpp-junk-banner' },
+        h(
+          'div',
+          { className: 'lvpp-junk-banner-text' },
+          h('b', null, '⚠ Первые страницы забиты мелочью '),
+          `(${fmtPrice(st.loadedMinPrice)} – ${fmtPrice(st.loadedMaxPrice)}), хотя на сайте есть товары от ${fmtPrice(this.siteLowPrice)} до ${fmtPrice(this.siteHighPrice)}. Прыгнуть к реальным ценам:`
+        ),
+        h(
+          'div',
+          { className: 'lvpp-junk-banner-actions' },
+          jumps.map((v) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
+                onClick: () => this.jumpToServerMinPrice(v),
+              },
+              `От ${v} € с сервера`
+            )
+          )
+        )
+      )
+    );
   }
 
   renderQuickChips() {
@@ -1503,8 +1892,8 @@ export class LvPriceProApp {
       return;
     }
 
-    const nextBatch = remaining.slice(0, 4);
-    const maxAll = remaining.slice(0, 14);
+    const nextBatch = remaining.slice(0, 3);
+    const maxAll = remaining.slice(0, 6);
     mountChildren(
       wrap,
       h(
@@ -1518,7 +1907,7 @@ export class LvPriceProApp {
         icon('download'),
         ` + ещё ${nextBatch.length} стр.`
       ),
-      remaining.length > 4
+      remaining.length > 3
         ? h(
             'button',
             {
@@ -1550,14 +1939,76 @@ export class LvPriceProApp {
     const pinnedSet = new Set(this.settings.pinnedItems.map((p) => p.id));
 
     if (items.length === 0) {
+      const st = this.lastPipeline.stats;
+      const remainingCount = Math.max(0, this.totalUpstreamPages - this.loader.loadedPages.size);
+      const reasons = [];
+      if (st.sponsoredCount) reasons.push(`реклама: ${st.sponsoredCount}`);
+      if (st.accessoryCount) reasons.push(`аксессуары: ${st.accessoryCount}`);
+      if (st.usedCount) reasons.push(`б/у: ${st.usedCount}`);
+      if (st.blacklistedCount) reasons.push(`ЧС: ${st.blacklistedCount}`);
+      if (st.localQueryFilteredCount) reasons.push(`фильтр: ${st.localQueryFilteredCount}`);
+
+      const loadedPriceInfo =
+        st.loadedMinPrice != null && st.loadedMaxPrice != null
+          ? ` (цены в загруж.: ${fmtPrice(st.loadedMinPrice)} – ${fmtPrice(st.loadedMaxPrice)})`
+          : '';
+
+      const queryMin = extractMinPriceFromQuery(this.localQuery);
+      const explicitMin = Math.max(this.priceMin || 0, queryMin || 0);
+      const jumps = this.computePriceJumpSuggestions();
+      if (explicitMin > 0 && explicitMin !== this.serverMinPrice && !jumps.includes(Math.floor(explicitMin))) {
+        jumps.unshift(Math.floor(explicitMin));
+      }
+
       mountChildren(
         mount,
         h(
           'div',
           { className: 'lvpp-empty' },
           h('div', { style: { fontSize: '16px', fontWeight: '700', color: 'var(--text)' } }, 'Ничего не осталось после фильтров'),
-          h('div', { className: 'lvpp-small' }, `Загружено ${this.rawItems.length} позиций, но активные фильтры / ЧС скрыли всё.`),
-          h('button', { type: 'button', className: 'lvpp-btn lvpp-btn-primary', dataset: { action: 'reset-all-filters' } }, 'Сбросить фильтры')
+          h(
+            'div',
+            { className: 'lvpp-small' },
+            `Загружено ${this.rawItems.length} поз.${loadedPriceInfo}.`,
+            reasons.length ? ` Скрыто — ${reasons.join(' · ')}.` : ''
+          ),
+          remainingCount > 0
+            ? h(
+                'div',
+                { className: 'lvpp-small', style: { color: 'var(--amber)' } },
+                `На сайте ещё ${remainingCount} стр. не загружено` +
+                  (this.siteHighPrice ? ` (диапазон цен на сайте до ${fmtPrice(this.siteHighPrice)})` : '') +
+                  ' — нужные товары, скорее всего, на следующих страницах или выше по цене!'
+              )
+            : null,
+          h(
+            'div',
+            { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center', marginTop: '6px' } },
+            jumps.slice(0, 3).map((v) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lvpp-btn lvpp-btn-primary',
+                  onClick: () => this.jumpToServerMinPrice(v),
+                },
+                `🚀 Загрузить с сервера от ${v} €`
+              )
+            ),
+            remainingCount > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'lvpp-btn lvpp-btn-active',
+                    style: { height: '38px' },
+                    onClick: () => this.digUntilFound(6, 15),
+                  },
+                  `🔎 Копать дальше (+${Math.min(6, remainingCount)} стр.)`
+                )
+              : null,
+            h('button', { type: 'button', className: 'lvpp-btn', style: { height: '38px' }, dataset: { action: 'reset-all-filters' } }, 'Сбросить фильтры')
+          )
         )
       );
       mountChildren(pagTop);

@@ -298,6 +298,79 @@ UNIT_HTML = """<!doctype html>
 </html>"""
 
 
+def make_kurpirkt_iphone18_page(page: int, p1: int) -> str:
+    if p1 >= 200:
+        items = [
+            ("AiO.lv", "1501.49", "Apple iPhone 18 Pro 256GB Glacier viedtālrunis, MJRT4HX/A", "Mobilie Telefoni", True, False, "", ""),
+            ("1a.lv", "1429.00", "Mobilais telefons Apple iPhone 18 Pro MJRT4HX/A, 256 GB, glacier", "Mobilie Telefoni", False, False, "20+", "0.00€"),
+            ("220.lv", "1429.00", "Telefons Apple iPhone 18 Pro 256GB bordo - MJRR4HX/A", "Mobilie Telefoni", False, False, "10+", "2.50€"),
+            ("Dateks.lv", "1536.69", "Apple iPhone 18 Pro, 256GB, Silver (MJRQ4ZD/A)", "Mobilie Telefoni", False, False, "5", "3.50€"),
+            ("Euronics.lv", "1599.00", "Apple iPhone 18 Pro Max, 256 GB, melna (MJXN4HX/A)", "Mobilie Telefoni", False, False, "8", "0.00€"),
+        ]
+        total_pages = 1
+    else:
+        # Exact mirror of live kurpirkt.lv "iphone 18" page 1-2: 100% cheap glasses & cases!
+        items = [
+            ("AiO.lv", "1501.49", "Apple iPhone 18 Pro 256GB Glacier viedtālrunis, MJRT4HX/A", "Mobilie Telefoni", True, False, "", ""),
+            ("Bigone.lv", "0.90", "TFO Rūdīts 2,5D stikls iPhone 16 Pro / 17 / 18 / 18 Pro", "Aksesuāri", False, False, "20+", "2.50€"),
+            ("Bigone.lv", "1.40", "TFO Rūdīts 2,5D stikls iPhone 18 Pro Max", "Aksesuāri", False, False, "15", "2.50€"),
+            ("Electrobase.lv", "12.71", "Tech-Protect Basicmag Magsafe Case iPhone 17 Pro / 18 Pro", "Vāciņi", False, False, "5", "2.50€"),
+            ("Fotoaparatas.lt", "12.99", "Crong Privacy 3D Armour Glass iPhone 18 Pro Max", "", False, False, "", ""),
+            ("Intop.lv", "13.31", "TECH-PROTECT MAGPEAK MAGSAFE CASE IPHONE 18 PRO MAX", "", False, False, "", ""),
+        ]
+        total_pages = 2
+
+    cards = []
+    for idx, (shop, price, title, cat, is_promo, is_used, stock, deliv) in enumerate(items, 1):
+        pid = (p1 + 1) * 10000 + page * 100 + idx
+        if is_promo:
+            cards.append(f"""
+            <div class="precebloks">
+              <div><img src="/img/ieskaties2.png"></div>
+              <div class="oneproduct regularblock" style="background:#fffff8;">
+                <a target="_blank" href="/out.php?pid={pid}&amp;cid=5388&amp;q=iphone+18">
+                  <div class="title"><h2>{title}</h2></div>
+                  <div class="path">{cat}</div>
+                  <div class="image"><img src="{SVG_THUMB_PHONE}" class="resimg campaignimage"></div>
+                </a>
+                <div class="shop"><div class="campaignname"><a href="/out.php?pid={pid}">{shop}</a></div></div>
+                <div class="campaignprice">{price} €</div>
+              </div>
+            </div>""")
+        else:
+            st_html = f'<div class="stock">Noliktavā: <span>{stock}</span></div>' if stock else ""
+            dl_html = f'<div class="delivery"><a href="#deliv">Piegāde no: <span>{deliv}</span></a></div>' if deliv else ""
+            cards.append(f"""
+            <div class="precebloks" itemprop="offers" itemscope itemtype="http://schema.org/Offer">
+              <div class="oneproduct regularblock">
+                <a target="_blank" href="/out.php?pid={pid}&amp;sid=100&amp;q=iphone+18">
+                  <div class="title"><h2>{title}</h2></div>
+                  <div class="path">{cat}</div>
+                  <div class="image"><img src="{SVG_THUMB_PHONE}" class="resimg"></div>
+                </a>
+                <div class="shop">
+                  <div class="name"><a href="veikals.php?shop={shop}"><span itemprop="seller">{shop}</span></a></div>
+                  {st_html}{dl_html}
+                </div>
+                <div class="price"><span itemprop="price">{price}</span> <span>€</span></div>
+              </div>
+            </div>""")
+
+    return f"""<!doctype html>
+<html lang="lv" data-lvpp-test-site="kurpirkt">
+<head><meta charset="utf-8"><title>iPhone 18 — KurPirkt Junk-Wall Fixture</title></head>
+<body>
+  <form id="headsearchform" action="/cena.php" method="GET"><input id="q" class="headsearchfield" name="q" value="iphone 18"></form>
+  <div class="main_container">
+    <div id="head_resultcount">Atrastas: <span itemprop="offerCount">2400</span> preces <b>98</b> veikalos Cena no <b><span itemprop="lowPrice">225.00</span> €</b> līdz <b><span itemprop="highPrice">2492.00</span> €</b></div>
+    {''.join(cards)}
+  </div>
+  <div class="paging"><font>1 - 38 , kopā: 1000</font><font>({total_pages} lapas)</font></div>
+  <script src="/dist/chromium/content.js"></script>
+</body>
+</html>"""
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -326,6 +399,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.send_text(make_salidzini_page(offset), "text/html")
         if parsed.path == "/cena.php":
             page = int(qs.get("page", ["1"])[0])
+            q = (qs.get("q", [""])[0] or "").lower()
+            p1 = int(qs.get("p1", ["0"])[0] or "0")
+            if "iphone 18" in q:
+                return self.send_text(make_kurpirkt_iphone18_page(page, p1), "text/html")
             return self.send_text(make_kurpirkt_page(page), "text/html")
         self.send_response(404)
         self.end_headers()

@@ -525,3 +525,21 @@ export function extractUpstreamQuery(raw) {
 
   return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
+
+/**
+ * Extract an explicit minimum price floor from operators like `price:500..2000`, `>500`, `>=300`
+ * so we can pass it directly to the upstream server (`cn=` / `p1=`) and skip pages of €1 accessories.
+ */
+export function extractMinPriceFromQuery(raw) {
+  const tokens = lexQuery(raw);
+  let minPrice = null;
+  for (const t of tokens) {
+    if (t.negated) continue;
+    if (t.type === 'PRICE_RANGE' && t.min != null && t.min > 0) {
+      minPrice = minPrice == null ? t.min : Math.max(minPrice, t.min);
+    } else if (t.type === 'PRICE' && (t.op === '>' || t.op === '>=') && t.value > 0) {
+      minPrice = minPrice == null ? t.value : Math.max(minPrice, t.value);
+    }
+  }
+  return minPrice != null ? Math.floor(minPrice) : null;
+}

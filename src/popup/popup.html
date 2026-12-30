@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LV Price Pro</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --card: #161d27;
+      --border: #263041;
+      --text: #e6edf3;
+      --muted: #8b98a9;
+      --accent: #3b82f6;
+      --green: #22c55e;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 330px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      padding: 14px;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .brand {
+      font-weight: 800;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .pill {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(59,130,246,0.18);
+      color: var(--accent);
+    }
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .input {
+      width: 100%;
+      height: 36px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid #37455c;
+      background: #0b0f14;
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+    .input:focus { border-color: var(--accent); }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .btn {
+      height: 34px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .btn:hover { background: #1e2736; }
+    .btn-s { border-color: rgba(34,197,94,0.45); color: var(--green); }
+    .btn-k { border-color: rgba(245,158,11,0.45); color: var(--amber); }
+    .btn-both {
+      grid-column: 1 / -1;
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-both:hover { background: #2563eb; }
+    .stats {
+      margin-top: 12px;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .stats b { color: var(--text); }
+    .hint {
+      margin-top: 10px;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+    code {
+      font-family: ui-monospace, Consolas, monospace;
+      color: var(--accent);
+    }
+  </style>
+</head>
+<body>
+  <div class="head">
+    <div class="brand">LV Price Pro <span class="pill">v1.0</span></div>
+    <label class="toggle">
+      <input type="checkbox" id="enabled-chk" checked />
+      <span>Включён</span>
+    </label>
+  </div>
+
+  <form id="quick-form">
+    <input
+      type="search"
+      class="input"
+      id="quick-q"
+      placeholder="Запрос (можно -case price:50..300)"
+      autofocus
+    />
+    <div class="row">
+      <button type="submit" class="btn btn-s" data-target="salidzini">Salidzini.lv ↗</button>
+      <button type="button" class="btn btn-k" data-target="kurpirkt" id="btn-k">KurPirkt.lv ↗</button>
+      <button type="button" class="btn btn-both" id="btn-both">Открыть оба сайта ↗</button>
+    </div>
+  </form>
+
+  <div class="stats">
+    <span>В ЧС: <b id="bl-count">0</b></span>
+    <span>Отложено: <b id="pin-count">0</b></span>
+    <span>Вид: <b id="view-mode">Таблица</b></span>
+  </div>
+
+  <div class="hint">
+    Операторы работают прямо отсюда: <code>"ddr5"</code>, <code>-sodimm</code>, <code>(4070 | 4070ti)</code>, <code>price:100..400</code>, <code>-shop:joom</code>.
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

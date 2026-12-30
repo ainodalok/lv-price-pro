@@ -1,0 +1,15 @@
+# Build & release artifacts (distributed via GitHub Releases)
+dist/
+release/
+
+# Python caches & environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

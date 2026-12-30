@@ -242,7 +242,9 @@ def main() -> int:
         if mpath.exists():
             m = json.loads(mpath.read_text("utf-8"))
             desc = m.get("description", "")
+            name = m.get("name", "")
             check(m.get("version") == version, f"{target} manifest version != {version}: {m.get('version')}")
+            check(0 < len(name) <= 45, f"{target} name > 45 chars ({len(name)}): {name!r}")
             check(len(desc) <= 132, f"{target} description > 132 chars ({len(desc)})")
             check("host_permissions" not in m, f"{target} manifest must not request host_permissions")
 

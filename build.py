@@ -21,7 +21,9 @@ SRC = ROOT / "src"
 DIST = ROOT / "dist"
 VERSION = "1.4.0"
 
-EXTENSION_NAME = "LV Price Pro — Smart Filter for Salidzini.lv & KurPirkt.lv"
+# Mozilla AMO enforces a strict 45-char limit on manifest.json "name"
+EXTENSION_NAME = "LV Price Pro — Salidzini & KurPirkt"
+assert len(EXTENSION_NAME) <= 45, f"Name too long ({len(EXTENSION_NAME)} > 45)"
 # Chrome Web Store enforces a strict 132-char limit on manifest.json "description"
 EXTENSION_DESCRIPTION = (
     "Удобный UI, Google-операторы поиска, честная цена с доставкой, PTAC и "

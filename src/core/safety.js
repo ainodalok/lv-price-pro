@@ -10,8 +10,10 @@ const HARD_CHALLENGE_SELECTORS = [
   '#cf-challenge-running',
   '#cf-wrapper',
   'input[name="cf-turnstile-response"]',
+  'input[name="h-captcha-response"]',
+  'form#check_form .h-captcha',
   'iframe[src*="challenges.cloudflare.com"]',
-  'script[src*="/cdn-cgi/challenge-platform/"]',
+  'script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]',
   'meta[http-equiv="refresh"][content*="cdn-cgi"]',
   '#px-captcha',
 ];
@@ -31,12 +33,14 @@ const CHALLENGE_TITLE_RE =
 const CHALLENGE_BODY_RE =
   /enable javascript and cookies to continue|verify you are human|checking if the site connection is secure|cloudflare ray id|подтвердите, что вы человек|проверка безопасности подключения|apstipriniet, ka esat cilvēks/i;
 
+// Target actual visible blocking dialogs/backdrops rather than 0x0 outer CMP wrapper roots
 const CONSENT_SELECTORS = [
-  '.fc-consent-root',
-  '#onetrust-consent-sdk',
+  '#onetrust-banner-sdk',
+  '.onetrust-pc-dark-filter',
+  '#didomi-notice',
+  '.fc-dialog-overlay',
   '#CybotCookiebotDialog',
-  '.qc-cmp2-container',
-  '#didomi-host',
+  '.qc-cmp2-summary-buttons',
 ];
 
 function extractVisibleText(doc) {
@@ -54,7 +58,7 @@ function extractVisibleText(doc) {
 export function isChallengeDocument(doc) {
   if (!doc) return false;
   try {
-    // Hard Cloudflare / Turnstile interstitial indicators ALWAYS win
+    // Hard Cloudflare / Turnstile / hCaptcha interstitial indicators ALWAYS win
     for (const sel of HARD_CHALLENGE_SELECTORS) {
       if (doc.querySelector(sel)) return true;
     }
@@ -79,12 +83,21 @@ export function isChallengeDocument(doc) {
 export function hasBlockingConsentOverlay(doc) {
   if (!doc) return false;
   try {
+    const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+    const getCS = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle.bind(win) : null;
+    if (!getCS) return false;
+
     for (const sel of CONSENT_SELECTORS) {
-      const el = doc.querySelector(sel);
-      if (!el) continue;
-      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-        const cs = window.getComputedStyle(el);
-        if (cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity || 1) > 0) {
+      const nodes = doc.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (!el || el.hidden) continue;
+        const cs = getCS(el);
+        const opacity = cs.opacity === '' || cs.opacity == null ? 1 : Number(cs.opacity);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || !(opacity > 0)) {
+          continue;
+        }
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+        if (rect && rect.width >= 120 && rect.height >= 60) {
           return true;
         }
       }
@@ -95,11 +108,20 @@ export function hasBlockingConsentOverlay(doc) {
   return false;
 }
 
-export function isChallengeResponse(res, doc) {
+export function classifyResponseError(res, doc) {
+  let hasCfMitigated = false;
+  let status = 0;
   if (res) {
     const mitigated = res.headers?.get?.('cf-mitigated') || '';
-    if (/challenge/i.test(mitigated)) return true;
-    if (res.status === 403 || res.status === 429 || res.status === 503) return true;
+    hasCfMitigated = /challenge/i.test(mitigated);
+    status = Number(res.status || 0);
   }
-  return isChallengeDocument(doc);
+  const hasChallengeDom = isChallengeDocument(doc);
+  const isChallenge = hasCfMitigated || status === 403 || hasChallengeDom;
+  const isRateLimit = !isChallenge && (status === 429 || status === 503);
+  return { isChallenge, isRateLimit };
+}
+
+export function isChallengeResponse(res, doc) {
+  return classifyResponseError(res, doc).isChallenge;
 }

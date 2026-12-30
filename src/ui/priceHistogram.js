@@ -16,15 +16,22 @@ export function renderHistogramNode(histogram, priceMin, priceMax, fmtPrice) {
       (priceMin == null || b.to >= priceMin) &&
       (priceMax == null || b.from <= priceMax);
     const fromVal = preserveDecimals ? Math.round(b.from * 100) / 100 : Math.floor(b.from);
+    const toVal = preserveDecimals ? Math.round(b.to * 100) / 100 : Math.ceil(b.to);
     const tooltip = `${fmtPrice(b.from)} – ${fmtPrice(b.to)}: ${b.count} шт. (клик — отсечь ниже ${fmtPrice(fromVal)})`;
-    return h('button', {
-      type: 'button',
-      className: `lvpp-hist-bar ${inRange ? 'is-in' : 'is-out'}`,
-      style: { height: `${b.count === 0 ? 3 : pct}%` },
-      dataset: { histFrom: fromVal },
-      title: tooltip,
-      'aria-label': tooltip,
-    });
+    return h(
+      'button',
+      {
+        type: 'button',
+        className: `lvpp-hist-col ${inRange ? 'is-in' : 'is-out'}`,
+        dataset: { histFrom: fromVal, histTo: toVal },
+        title: tooltip,
+        'aria-label': tooltip,
+      },
+      h('span', {
+        className: `lvpp-hist-bar ${inRange ? 'is-in' : 'is-out'}`,
+        style: { height: `${b.count === 0 ? 3 : pct}%` },
+      })
+    );
   });
 
   // Only suggest cutting cheap outliers if cheap items are visible AND priceMax wouldn't contradict it
@@ -43,7 +50,7 @@ export function renderHistogramNode(histogram, priceMin, priceMax, fmtPrice) {
             className: 'lvpp-cut-pill',
             dataset: { action: 'apply-suggested-min', val: histogram.suggestedMin },
           },
-          `✂ Отсечь мелочь (< ${histogram.suggestedMin} €)`
+          `Отсечь мелочь (< ${histogram.suggestedMin}\u00a0€)`
         )
       : null;
 

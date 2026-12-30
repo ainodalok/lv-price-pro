@@ -1,7 +1,9 @@
 // Pure safe DOM builder utilities (zero innerHTML, 100% AMO addons-linter compliant)
-// Defense-in-depth: blocks protocol-relative // / /\, blocks string on* attributes, srcdoc, formaction.
+// Defense-in-depth: strips control whitespace, blocks protocol-relative // / /\,
+// restricts data:image/* to <img> only, blocks dangerous attrs & unsafe SVG tags.
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const SAFE_SVG_TAGS = new Set(['svg', 'path', 'circle', 'rect', 'line', 'polyline', 'polygon', 'g']);
 
 function isLocalTestHost() {
   try {
@@ -13,7 +15,7 @@ function isLocalTestHost() {
 }
 
 export function safeUrl(url, allowDataImage = false) {
-  const s = String(url || '').trim();
+  const s = String(url || '').replace(/[\u0000-\u001f]/g, '').trim();
   if (!s) return '';
   if (/^https?:\/\//i.test(s)) return s;
   if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) return s;
@@ -37,9 +39,10 @@ export function appendChildren(parent, children) {
   }
 }
 
-const BLOCKED_ATTRS = new Set(['srcdoc', 'formaction']);
+const BLOCKED_ATTRS = new Set(['srcdoc', 'formaction', 'action', 'srcset', 'data', 'xlink:href']);
 
 export function h(tag, props = null, ...children) {
+  const tagLower = String(tag || '').toLowerCase();
   const el = document.createElement(tag);
   if (props) {
     for (const [k, v] of Object.entries(props)) {
@@ -65,11 +68,14 @@ export function h(tag, props = null, ...children) {
       } else if (lower === 'checked' || lower === 'disabled' || lower === 'selected' || lower === 'autofocus') {
         el[lower] = Boolean(v);
         if (v) el.setAttribute(lower, '');
+      } else if (lower === 'referrerpolicy') {
+        el.referrerPolicy = String(v);
+        el.setAttribute('referrerpolicy', String(v));
       } else if (lower === 'href') {
         const clean = safeUrl(v, false);
         if (clean) el.setAttribute('href', clean);
       } else if (lower === 'src') {
-        const clean = safeUrl(v, true);
+        const clean = safeUrl(v, tagLower === 'img');
         if (clean) el.setAttribute('src', clean);
       } else {
         el.setAttribute(k, v === true ? '' : String(v));
@@ -87,12 +93,19 @@ export function mountChildren(container, ...children) {
 }
 
 export function svgEl(tag, attrs = {}, ...children) {
-  const el = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v != null) el.setAttribute(k, String(v));
+  const cleanTag = String(tag || '').toLowerCase();
+  if (!SAFE_SVG_TAGS.has(cleanTag)) return null;
+  const el = document.createElementNS(SVG_NS, cleanTag);
+  if (attrs && typeof attrs === 'object') {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null) continue;
+      const lower = k.toLowerCase();
+      if (lower.startsWith('on') || lower === 'href' || lower === 'xlink:href') continue;
+      el.setAttribute(k, String(v));
+    }
   }
   for (const c of children) {
-    if (c) el.appendChild(c);
+    if (c instanceof Node) el.appendChild(c);
   }
   return el;
 }

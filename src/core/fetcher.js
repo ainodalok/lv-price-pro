@@ -3,7 +3,7 @@
 // - Monotonic requestId ownership prevents stale responses or finally-blocks from clobbering active fetches
 // - Immediately halts and reports on Cloudflare / CAPTCHA / 403 / 429 / 503
 
-import { isChallengeResponse } from './safety.js';
+import { classifyResponseError } from './safety.js';
 import { generateQueryVariants } from './tokenizer.js';
 
 function abortableSleep(ms, signal) {
@@ -44,6 +44,7 @@ export class PageLoader {
     this.abort();
     this.baseUrlObj = new URL(newUrl, this.baseUrlObj.origin);
     this.loadedPages.clear();
+    this.loadedVariants.clear();
     this.lastError = null;
   }
 
@@ -71,13 +72,26 @@ export class PageLoader {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
 
-    if (isChallengeResponse(res, doc)) {
+    const { isChallenge, isRateLimit } = classifyResponseError(res, doc);
+
+    if (isChallenge) {
       const xfo = (res.headers?.get?.('x-frame-options') || '').toLowerCase();
       const csp = (res.headers?.get?.('content-security-policy') || '').toLowerCase();
       const frameBlocked = xfo.includes('deny') || /frame-ancestors\s+[^;]*'none'/i.test(csp);
-      const err = new Error(`Проверка безопасности / лимит сайта (HTTP ${res.status})`);
+      const err = new Error(`Проверка безопасности сайта (HTTP ${res.status})`);
       err.isChallenge = true;
+      err.isRateLimit = false;
       err.frameBlocked = frameBlocked;
+      err.status = res.status;
+      err.url = res.url || url;
+      throw err;
+    }
+
+    if (isRateLimit) {
+      const err = new Error(`Сайт временно ограничил частоту запросов (HTTP ${res.status})`);
+      err.isChallenge = false;
+      err.isRateLimit = true;
+      err.frameBlocked = false;
       err.status = res.status;
       err.url = res.url || url;
       throw err;
@@ -85,6 +99,9 @@ export class PageLoader {
 
     if (!res.ok) {
       const err = new Error(`HTTP ${res.status}`);
+      err.isChallenge = false;
+      err.isRateLimit = false;
+      err.frameBlocked = false;
       err.status = res.status;
       err.url = res.url || url;
       throw err;
@@ -119,6 +136,7 @@ export class PageLoader {
       }
       this.lastError = {
         isChallenge: Boolean(err?.isChallenge),
+        isRateLimit: Boolean(err?.isRateLimit),
         frameBlocked: Boolean(err?.frameBlocked),
         isPageCap: false,
         status: err?.status || null,
@@ -182,6 +200,7 @@ export class PageLoader {
             reachedEnd = true;
             this.lastError = {
               isChallenge: false,
+              isRateLimit: false,
               frameBlocked: false,
               isPageCap: true,
               pageNum,
@@ -207,6 +226,7 @@ export class PageLoader {
           remainingPages = toFetch.slice(i);
           this.lastError = {
             isChallenge: Boolean(err?.isChallenge),
+            isRateLimit: Boolean(err?.isRateLimit),
             frameBlocked: Boolean(err?.frameBlocked),
             isPageCap: false,
             status: err?.status || null,
@@ -284,6 +304,7 @@ export class PageLoader {
           stoppedByError = true;
           this.lastError = {
             isChallenge: Boolean(err?.isChallenge),
+            isRateLimit: Boolean(err?.isRateLimit),
             frameBlocked: Boolean(err?.frameBlocked),
             status: err?.status || null,
             url: err?.url || url,

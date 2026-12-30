@@ -10,6 +10,12 @@ import {
   STORAGE_KEY,
   V2_ADDED_BRANDS,
   V2_ADDED_STOPWORDS,
+  V3_ADDED_BRANDS,
+  V3_ADDED_CATEGORIES,
+  V3_ADDED_STOPWORDS,
+  V3_REMOVED_BRANDS,
+  V3_REMOVED_CATEGORIES,
+  V3_REMOVED_STOPWORDS,
   VALID_PER_PAGE,
   VALID_SORT_MODES,
   VALID_THEMES,
@@ -175,7 +181,8 @@ function cleanStringList(arr, fallback, maxLen = 200, maxItemLen = 80) {
 
 function sanitizeHttpUrl(url, allowRelative = false) {
   if (typeof url !== 'string') return '';
-  const s = url.trim().slice(0, 1024);
+  // Strip ASCII tab/CR/LF before URL checks (browsers ignore [\t\n\r] in URLs, so "/\t/evil.com" becomes "//evil.com")
+  const s = url.replace(/[\t\n\r]/g, '').trim().slice(0, 1024);
   if (!s) return '';
   if (/^https?:\/\//i.test(s)) return s;
   if (allowRelative && s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) return s;
@@ -194,6 +201,7 @@ function sanitizePinnedItems(arr) {
     seen.add(id);
     const price = Number(raw.price);
     const deliv = raw.deliveryCost == null ? null : Number(raw.deliveryCost);
+    const svcFee = raw.serviceFee == null ? null : Number(raw.serviceFee);
     out.push({
       id,
       source: raw.source === 'kurpirkt' ? 'kurpirkt' : 'salidzini',
@@ -201,6 +209,7 @@ function sanitizePinnedItems(arr) {
       shop: typeof raw.shop === 'string' ? raw.shop.trim().slice(0, 100) : '',
       price: Number.isFinite(price) && price >= 0 ? price : null,
       deliveryCost: deliv != null && Number.isFinite(deliv) && deliv >= 0 ? deliv : null,
+      serviceFee: svcFee != null && Number.isFinite(svcFee) && svcFee >= 0 ? svcFee : null,
       url: sanitizeHttpUrl(raw.url, true),
       image: sanitizeHttpUrl(raw.image, true),
       savedAt: Number.isFinite(Number(raw.savedAt)) ? Number(raw.savedAt) : Date.now(),
@@ -245,13 +254,50 @@ export function mergeSettings(loaded) {
   let accStopwords = cleanStringList(src.accessoryStopwords, DEFAULT_SETTINGS.accessoryStopwords, 300, 80);
   let accBrands = cleanStringList(src.accessoryBrands, DEFAULT_SETTINGS.accessoryBrands, 250, 80);
   const accPreps = cleanStringList(src.accessoryPrepositions, DEFAULT_SETTINGS.accessoryPrepositions, 80, 40);
-  const accCats = cleanStringList(src.accessoryCategories, DEFAULT_SETTINGS.accessoryCategories, 150, 80);
+  let accCats = cleanStringList(src.accessoryCategories, DEFAULT_SETTINGS.accessoryCategories, 150, 80);
 
-  // Seamless one-time migration from v1.0/v1.1: append newly added v1.2 stopwords & brands
-  // without discarding any custom words the user previously saved.
+  // Seamless one-time migrations for non-custom accessory rules:
+  // - < 2: union-merge v1.2 additions without discarding custom words
+  // - < 3: prune obsolete v3-removed entries and union-merge v1.3 additions
   if (savedRulesVer < RULES_VERSION && !isCustomRules) {
-    accStopwords = cleanStringList([...accStopwords, ...V2_ADDED_STOPWORDS], DEFAULT_SETTINGS.accessoryStopwords, 300, 80);
-    accBrands = cleanStringList([...accBrands, ...V2_ADDED_BRANDS], DEFAULT_SETTINGS.accessoryBrands, 250, 80);
+    if (savedRulesVer < 2) {
+      const v2Stop = Array.isArray(V2_ADDED_STOPWORDS) ? V2_ADDED_STOPWORDS : [];
+      const v2Brands = Array.isArray(V2_ADDED_BRANDS) ? V2_ADDED_BRANDS : [];
+      accStopwords = cleanStringList([...accStopwords, ...v2Stop], DEFAULT_SETTINGS.accessoryStopwords, 300, 80);
+      accBrands = cleanStringList([...accBrands, ...v2Brands], DEFAULT_SETTINGS.accessoryBrands, 250, 80);
+    }
+    if (savedRulesVer < 3 && RULES_VERSION >= 3) {
+      const removedStop = new Set(
+        (Array.isArray(V3_REMOVED_STOPWORDS) ? V3_REMOVED_STOPWORDS : []).map((s) => String(s).toLowerCase().trim())
+      );
+      const removedBrands = new Set(
+        (Array.isArray(V3_REMOVED_BRANDS) ? V3_REMOVED_BRANDS : []).map((s) => String(s).toLowerCase().trim())
+      );
+      const removedCats = new Set(
+        (Array.isArray(V3_REMOVED_CATEGORIES) ? V3_REMOVED_CATEGORIES : []).map((c) => String(c).toLowerCase().trim())
+      );
+      const addedStop = Array.isArray(V3_ADDED_STOPWORDS) ? V3_ADDED_STOPWORDS : [];
+      const addedBrands = Array.isArray(V3_ADDED_BRANDS) ? V3_ADDED_BRANDS : [];
+      const addedCats = Array.isArray(V3_ADDED_CATEGORIES) ? V3_ADDED_CATEGORIES : [];
+      accStopwords = cleanStringList(
+        [...accStopwords.filter((w) => !removedStop.has(w)), ...addedStop],
+        DEFAULT_SETTINGS.accessoryStopwords,
+        300,
+        80
+      );
+      accBrands = cleanStringList(
+        [...accBrands.filter((b) => !removedBrands.has(b)), ...addedBrands],
+        DEFAULT_SETTINGS.accessoryBrands,
+        250,
+        80
+      );
+      accCats = cleanStringList(
+        [...accCats.filter((c) => !removedCats.has(c)), ...addedCats],
+        DEFAULT_SETTINGS.accessoryCategories,
+        150,
+        80
+      );
+    }
   }
 
   return {
@@ -299,11 +345,49 @@ export function mergeSettings(loaded) {
 }
 
 let writeQueue = Promise.resolve();
+let lastSavedSnapshotJson = '';
+let lastSavedAt = 0;
+let localWriteInFlight = 0;
+let lastKnownJson = '';
+const recentLocalSnapshots = new Map();
+
+function pruneRecentSnapshots(now) {
+  for (const [snap, entry] of recentLocalSnapshots) {
+    if (now - entry.ts > 1500) recentLocalSnapshots.delete(snap);
+  }
+}
+
+function recordLocalSnapshot(snapshotJson) {
+  const now = Date.now();
+  pruneRecentSnapshots(now);
+  const existing = recentLocalSnapshots.get(snapshotJson);
+  recentLocalSnapshots.set(snapshotJson, {
+    count: (existing ? existing.count : 0) + 1,
+    ts: now,
+  });
+}
+
+function consumeSelfEcho(nextJson) {
+  const now = Date.now();
+  pruneRecentSnapshots(now);
+  const entry = recentLocalSnapshots.get(nextJson);
+  if (entry) {
+    if (entry.count <= 1) recentLocalSnapshots.delete(nextJson);
+    else entry.count--;
+    return true;
+  }
+  if (nextJson === lastSavedSnapshotJson && (localWriteInFlight > 0 || now - lastSavedAt <= 1500)) {
+    return true;
+  }
+  return false;
+}
 
 export async function loadSettings() {
   const backend = resolveBackend();
   const data = await backend.get(STORAGE_KEY);
-  return mergeSettings(data);
+  const merged = mergeSettings(data);
+  lastKnownJson = JSON.stringify(merged);
+  return merged;
 }
 
 /**
@@ -311,41 +395,145 @@ export async function loadSettings() {
  */
 export function saveSettings(settings) {
   const clean = mergeSettings(settings);
+  const snapshotJson = JSON.stringify(clean);
+  lastSavedSnapshotJson = snapshotJson;
+  lastSavedAt = Date.now();
+  lastKnownJson = snapshotJson;
+  recordLocalSnapshot(snapshotJson);
+  localWriteInFlight++;
+
   const backend = resolveBackend();
-  const task = writeQueue.then(() => backend.set(STORAGE_KEY, clean)).then(() => clean);
-  writeQueue = task.catch(() => {});
-  return task;
+  const task = writeQueue
+    .then(() => backend.set(STORAGE_KEY, clean))
+    .then(() => {
+      lastSavedAt = Date.now();
+      return clean;
+    });
+  const settled = task.finally(() => {
+    localWriteInFlight = Math.max(0, localWriteInFlight - 1);
+  });
+  writeQueue = settled.catch(() => {});
+  return settled;
 }
 
 /**
- * Subscribe to cross-tab / popup settings changes (works in Chrome, Firefox, and localStorage tabs).
+ * Subscribe to cross-tab / popup settings changes (isolated strictly by active backend:
+ * GM value-change listener + focus/visibility fallback for userscripts, browser/chrome storage.onChanged
+ * with self-echo suppression for extensions, or localStorage storage event for fallback mode).
  */
 export function onSettingsChanged(callback) {
   const unsubs = [];
-  try {
-    const extApi = typeof browser !== 'undefined' && browser?.storage?.onChanged
-      ? browser
-      : typeof chrome !== 'undefined' && chrome?.storage?.onChanged
-        ? chrome
-        : null;
-    if (extApi) {
-      const handler = (changes, area) => {
-        if (area === 'local' && changes[STORAGE_KEY]?.newValue) {
-          callback(mergeSettings(changes[STORAGE_KEY].newValue));
+  const backend = resolveBackend();
+
+  if (backend.kind === 'gm') {
+    try {
+      if (typeof GM_addValueChangeListener === 'function') {
+        const listenerId = GM_addValueChangeListener(STORAGE_KEY, (_name, _oldVal, newVal, remote) => {
+          if (!remote || newVal == null) return;
+          const parsed = safeJsonParse(newVal);
+          if (!parsed) return;
+          const merged = mergeSettings(parsed);
+          const nextJson = JSON.stringify(merged);
+          if (nextJson === lastKnownJson) return;
+          lastKnownJson = nextJson;
+          callback(merged);
+        });
+        unsubs.push(() => {
+          try {
+            if (typeof GM_removeValueChangeListener === 'function' && listenerId != null) {
+              GM_removeValueChangeListener(listenerId);
+            }
+          } catch {
+            // ignore
+          }
+        });
+      }
+    } catch {
+      // ignore
+    }
+
+    // Re-read fallback on tab visibility/focus (enables cross-tab sync in Safari iOS Userscripts)
+    try {
+      let syncing = false;
+      const resyncFromGm = async () => {
+        if (syncing || localWriteInFlight > 0) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        syncing = true;
+        try {
+          const raw = await backend.get(STORAGE_KEY);
+          if (raw == null) return;
+          const merged = mergeSettings(raw);
+          const nextJson = JSON.stringify(merged);
+          if (nextJson !== lastKnownJson) {
+            lastKnownJson = nextJson;
+            callback(merged);
+          }
+        } catch {
+          // ignore
+        } finally {
+          syncing = false;
         }
       };
-      extApi.storage.onChanged.addListener(handler);
-      unsubs.push(() => extApi.storage.onChanged.removeListener(handler));
+      const onVisibility = () => {
+        if (document.visibilityState === 'visible') resyncFromGm();
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibility);
+        unsubs.push(() => document.removeEventListener('visibilitychange', onVisibility));
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('focus', resyncFromGm);
+        unsubs.push(() => window.removeEventListener('focus', resyncFromGm));
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
+
+    return () => unsubs.forEach((fn) => fn());
   }
 
+  if (backend.kind === 'browser' || backend.kind === 'chrome') {
+    try {
+      const extApi = backend.kind === 'browser' ? browser : chrome;
+      if (extApi?.storage?.onChanged) {
+        const handler = (changes, area) => {
+          if (area !== 'local' || !changes?.[STORAGE_KEY]?.newValue) return;
+          const merged = mergeSettings(changes[STORAGE_KEY].newValue);
+          const nextJson = JSON.stringify(merged);
+          if (consumeSelfEcho(nextJson)) return;
+          if (localWriteInFlight === 0) {
+            lastSavedSnapshotJson = '';
+            recentLocalSnapshots.clear();
+          }
+          lastKnownJson = nextJson;
+          callback(merged);
+        };
+        extApi.storage.onChanged.addListener(handler);
+        unsubs.push(() => {
+          try {
+            extApi.storage.onChanged.removeListener(handler);
+          } catch {
+            // ignore
+          }
+        });
+      }
+    } catch {
+      // ignore
+    }
+    return () => unsubs.forEach((fn) => fn());
+  }
+
+  // Fallback localStorage backend ONLY
   try {
     const storageHandler = (e) => {
       if (e.key === STORAGE_KEY && e.newValue) {
         const parsed = safeJsonParse(e.newValue);
-        if (parsed) callback(mergeSettings(parsed));
+        if (!parsed) return;
+        const merged = mergeSettings(parsed);
+        const nextJson = JSON.stringify(merged);
+        if (nextJson === lastKnownJson) return;
+        lastKnownJson = nextJson;
+        callback(merged);
       }
     };
     window.addEventListener('storage', storageHandler);

@@ -1,7 +1,15 @@
 // Hardened live DOM & HTML parser + URL builder for kurpirkt.lv
 
 import { extractSkus } from '../core/tokenizer.js';
-import { parseEuroNumber } from './salidzini.js';
+import {
+  extractShippingCost,
+  OUT_OF_STOCK_RE,
+  parseEuroNumber,
+  stripCfChallengeParams,
+  USED_BADGE_RE,
+  USED_TITLE_RE,
+  validMinPrice,
+} from './salidzini.js';
 
 const PAGE_SIZE = 38;
 
@@ -25,23 +33,8 @@ function stableHash(str) {
   return (h >>> 0).toString(36);
 }
 
-function extractShippingCost(text) {
-  if (!text) return null;
-  const s = String(text).replace(/\u00a0/g, ' ');
-  if (/bezmaksas/i.test(s)) {
-    if (/bezmaksas(?:\s+pieg[aā]de)?\s+(?:no|virs|pas[uū]t[iī]jumiem\s+virs)\s+\d/i.test(s)) {
-      return null;
-    }
-    return 0;
-  }
-  const m = s.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur\b)/i) || s.match(/€\s*(\d+(?:[.,]\d{1,2})?)/);
-  if (!m) return null;
-  const val = Number(m[1].replace(',', '.'));
-  return Number.isFinite(val) && val >= 0 ? val : null;
-}
-
-const USED_TITLE_RE =
-  /(?:^|[^a-zа-яāčēģīķļņšūž0-9])(?:lietot[aāisu]|atjaunot[aāisu]|used|refurbished|renewed|b\/u|б\/у)(?=$|[^a-zа-яāčēģīķļņšūž0-9])/i;
+const EXCLUDED_KURPIRKT_ROUTES_RE =
+  /^\/(?:veikals(?:\.php)?|veikali(?:\.php)?|info(?:\.php)?|kontakti(?:\.php)?|noteikumi(?:\.php)?|privatums(?:\.php)?|reklama(?:\.php)?|par-mums(?:\.php)?|palidziba(?:\.php)?|katalogs(?:\.php)?)(?:\/|$)/i;
 
 export const kurpirktAdapter = {
   id: 'kurpirkt',
@@ -60,12 +53,26 @@ export const kurpirktAdapter = {
     );
     if (!hasSiteDom) return 'other';
 
+    // Explicitly exclude shop profile & static/info pages (never hijack /veikals.php?shop=...)
+    if (EXCLUDED_KURPIRKT_ROUTES_RE.test(path)) {
+      return 'other';
+    }
+
     if ((path === '/' || path === '' || path === '/index.php') && !urlObj.searchParams.get('q')) {
       return 'home';
     }
-    if (/^\/cena\.php/i.test(path) || doc.querySelector('.main_container .precebloks')) {
-      return 'results';
+
+    // Return 'results' ONLY on /cena.php when a query or product blocks exist
+    if (/^\/cena\.php$/i.test(path)) {
+      const hasQuery = Boolean(
+        (urlObj.searchParams.get('q') || '').trim() ||
+        (doc.querySelector('input#q, input.headsearchfield')?.value || '').trim()
+      );
+      if (hasQuery || doc.querySelector('.main_container .precebloks, .precebloks')) {
+        return 'results';
+      }
     }
+
     return 'other';
   },
 
@@ -83,14 +90,19 @@ export const kurpirktAdapter = {
   },
 
   getServerMinPrice(urlObj) {
-    const p1 = Number(urlObj.searchParams.get('p1') || '');
+    const raw = (urlObj.searchParams.get('p1') || '').trim().replace(',', '.');
+    if (!raw) return null;
+    const p1 = Number(raw);
     return Number.isFinite(p1) && p1 > 0 ? p1 : null;
   },
 
   buildSearchUrl(query, hashPayload = '', serverMinPrice = null) {
-    let url = `/cena.php?q=${encodeURIComponent(query)}`;
-    if (serverMinPrice != null && serverMinPrice >= 1) {
-      url += `&p1=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    const cleanQuery = String(query ?? '').trim();
+    if (!cleanQuery) return '/';
+    let url = `/cena.php?q=${encodeURIComponent(cleanQuery)}`;
+    const floor = validMinPrice(serverMinPrice);
+    if (floor != null) {
+      url += `&p1=${encodeURIComponent(floor)}`;
     }
     return hashPayload ? `${url}#${hashPayload}` : url;
   },
@@ -99,8 +111,10 @@ export const kurpirktAdapter = {
     const u = new URL(baseUrlObj.href);
     u.hash = '';
     u.searchParams.delete('page');
-    if (minPrice != null && minPrice >= 1) {
-      u.searchParams.set('p1', String(Math.floor(minPrice)));
+    stripCfChallengeParams(u);
+    const floor = validMinPrice(minPrice);
+    if (floor != null) {
+      u.searchParams.set('p1', String(floor));
     } else {
       u.searchParams.delete('p1');
     }
@@ -110,6 +124,7 @@ export const kurpirktAdapter = {
   buildPageUrl(pageNumber, baseUrlObj) {
     const u = new URL(baseUrlObj.href);
     u.hash = '';
+    stripCfChallengeParams(u);
     if (pageNumber <= 1) {
       u.searchParams.delete('page');
     } else {
@@ -119,17 +134,23 @@ export const kurpirktAdapter = {
   },
 
   buildVariantSearchUrl(variantQuery, origin = 'https://www.kurpirkt.lv', serverMinPrice = null) {
-    let url = `${origin}/cena.php?q=${encodeURIComponent(variantQuery)}`;
-    if (serverMinPrice != null && serverMinPrice >= 1) {
-      url += `&p1=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    const cleanQuery = String(variantQuery ?? '').trim();
+    if (!cleanQuery) return `${origin}/`;
+    let url = `${origin}/cena.php?q=${encodeURIComponent(cleanQuery)}`;
+    const floor = validMinPrice(serverMinPrice);
+    if (floor != null) {
+      url += `&p1=${encodeURIComponent(floor)}`;
     }
     return url;
   },
 
   buildCrossSiteUrl(query, hashPayload = '', serverMinPrice = null) {
-    let url = `https://www.salidzini.lv/cena?q=${encodeURIComponent(query)}`;
-    if (serverMinPrice != null && serverMinPrice >= 1) {
-      url += `&cn=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    const cleanQuery = String(query ?? '').trim();
+    if (!cleanQuery) return 'https://www.salidzini.lv/';
+    let url = `https://www.salidzini.lv/cena?q=${encodeURIComponent(cleanQuery)}`;
+    const floor = validMinPrice(serverMinPrice);
+    if (floor != null) {
+      url += `&cn=${encodeURIComponent(floor)}`;
     }
     return hashPayload ? `${url}#${hashPayload}` : url;
   },
@@ -138,6 +159,12 @@ export const kurpirktAdapter = {
     const urlObj = new URL(sourceUrl);
     const origin = urlObj.origin;
     const currentPageNum = this.getCurrentPageNumber(doc, urlObj);
+    const queryWords = new Set(
+      this.getCurrentQuery(doc, urlObj)
+        .toLowerCase()
+        .split(/[^a-zа-яёāčēģīķļņšūž0-9]+/i)
+        .filter(Boolean)
+    );
     const blocks = doc.querySelectorAll('.precebloks');
     const items = [];
 
@@ -150,13 +177,16 @@ export const kurpirktAdapter = {
       const h2 = productLink.querySelector('.title h2') || productLink.querySelector('h2');
       if (!h2) return;
 
-      const hasRedUsed = Array.from(h2.querySelectorAll('span')).some((sp) =>
-        /lietot/i.test(sp.textContent || '')
-      );
+      const hasUsedBadge = Array.from(h2.querySelectorAll('span, b')).some((el) => {
+        const txt = (el.textContent || '').trim();
+        if (!USED_BADGE_RE.test(txt)) return false;
+        if (el.tagName === 'B' && queryWords.has(txt.toLowerCase())) return false;
+        return true;
+      });
       const title = (h2.textContent || '').replace(/\s+/g, ' ').trim();
       if (!title) return;
 
-      const isUsed = hasRedUsed || USED_TITLE_RE.test(title);
+      const isUsed = hasUsedBadge || USED_TITLE_RE.test(title);
 
       const isSponsored =
         Boolean(block.querySelector('img[src*="ieskaties"]')) ||
@@ -180,18 +210,28 @@ export const kurpirktAdapter = {
       const priceContainer = card.querySelector('.price, .campaignprice');
       const price = parseEuroNumber(priceSpan?.textContent?.trim() || priceContainer?.textContent);
 
-      const imgEl = productLink.querySelector('.image img.resimg, img.resimg');
-      const rawImg = imgEl?.getAttribute('src') || '';
-      const image = rawImg && !rawImg.includes('no_image') ? absUrl(rawImg, origin, true) : '';
+      const imgEl = productLink.querySelector('.image img.resimg, img.resimg, .image img');
+      const imgCandidates = [
+        imgEl?.getAttribute('data-src'),
+        imgEl?.getAttribute('data-original'),
+        imgEl?.getAttribute('src'),
+      ]
+        .map((v) => String(v || '').trim())
+        .filter((v) => v && !/no[_-]?image/i.test(v) && !/^data:image\/gif;base64,R0lGOD/i.test(v));
+      const image = imgCandidates.length ? absUrl(imgCandidates[0], origin, true) : '';
 
       const stockEl = shopWrap?.querySelector('.stock');
       let stockText = '';
       let inStock = false;
       if (stockEl) {
-        const rawStock = (stockEl.textContent || '').replace(/^Noliktavā:\s*/i, '').replace(/\s+/g, ' ').trim();
+        const rawStock = (stockEl.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/^Noliktavā:\s*/i, '')
+          .trim();
         if (rawStock) {
           stockText = rawStock;
-          inStock = !/^(?:0(?=$|[^0-9])|nav(?=$|[^a-zа-я])|p[eē]c\s+pas[uū]t|out\s+of\s+stock)/i.test(rawStock);
+          inStock = !OUT_OF_STOCK_RE.test(rawStock);
         }
       }
 
@@ -207,6 +247,8 @@ export const kurpirktAdapter = {
               ? '🚚 0€'
               : `🚚 no ${deliveryCost.toFixed(2).replace(/\.00$/, '')}€`
           );
+        } else if (delivText) {
+          summaryParts.push(`🚚 ${delivText.replace(/^Piegāde:\s*/i, '').trim() || delivText}`);
         }
       }
       if (stockText) {
@@ -234,6 +276,7 @@ export const kurpirktAdapter = {
         rating: null,
         reviews: '',
         price,
+        serviceFee: null,
         badges,
         category,
         image,
@@ -251,6 +294,7 @@ export const kurpirktAdapter = {
     });
 
     let totalItems = items.length;
+    let hasExplicitTotal = false;
     let totalPages = currentPageNum;
     let siteLowPrice = null;
     let siteHighPrice = null;
@@ -258,7 +302,13 @@ export const kurpirktAdapter = {
     const headCount = doc.querySelector('#head_resultcount');
     if (headCount) {
       const offerCount = headCount.querySelector('[itemprop="offerCount"]')?.textContent;
-      if (offerCount) totalItems = Number(offerCount.replace(/\s+/g, '')) || totalItems;
+      if (offerCount != null && offerCount.trim() !== '') {
+        const parsedTotal = Number(offerCount.replace(/\s+/g, ''));
+        if (Number.isFinite(parsedTotal) && parsedTotal >= 0) {
+          totalItems = parsedTotal;
+          hasExplicitTotal = true;
+        }
+      }
       const lowEl = headCount.querySelector('[itemprop="lowPrice"]');
       const highEl = headCount.querySelector('[itemprop="highPrice"]');
       if (lowEl) siteLowPrice = parseEuroNumber(lowEl.textContent);
@@ -280,8 +330,12 @@ export const kurpirktAdapter = {
         totalPages = maxPage;
       }
       const kopaMatch = pagingText.match(/kopā:\s*(\d+(?:\s+\d+)*)/i);
-      if (kopaMatch && totalItems === items.length) {
-        totalItems = Number(kopaMatch[1].replace(/\s+/g, '')) || totalItems;
+      if (kopaMatch && !hasExplicitTotal) {
+        const parsedTotal = Number(kopaMatch[1].replace(/\s+/g, ''));
+        if (Number.isFinite(parsedTotal) && parsedTotal >= 0) {
+          totalItems = parsedTotal;
+          hasExplicitTotal = true;
+        }
       }
     }
 
@@ -295,7 +349,8 @@ export const kurpirktAdapter = {
     const nativeToggles = [];
     doc.querySelectorAll('#head_showacc a[href]').forEach((a) => {
       const href = absUrl(a.getAttribute('href') || '', origin, false);
-      if (href) nativeToggles.push({ label: 'Parādīt aksesuārus (KurPirkt)', href });
+      const label = (a.textContent || '').replace(/\s+/g, ' ').trim() || 'Parādīt aksesuārus (KurPirkt)';
+      if (href) nativeToggles.push({ label, href });
     });
 
     return {

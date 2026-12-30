@@ -1,7 +1,7 @@
 // Default settings, presets, accessory rules, and unit constants
 
-export const APP_VERSION = '1.2.0';
-export const RULES_VERSION = 2;
+export const APP_VERSION = '1.3.0';
+export const RULES_VERSION = 3;
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';
 
@@ -45,24 +45,27 @@ export const TRUSTED_LV_SHOPS = [
 // that false-match real electronics (Dual-Band routers, laptops, AirPods Charging Case, Gorilla Glass, etc.).
 export const ACCESSORY_STOPWORDS = [
   // Latvian
-  'aizsarg*', 'vacin*', 'macin*', 'aizsargstikl*', 'stikl*', 'plev*',
+  'aizsarg*', 'vacin*', 'macin*', 'aizsargstikl*', 'ekrana stikl*', 'kameras stikl*',
+  'stiklin*', 'stikli', '3d stikls', 'ekrana plev*', 'plev*',
   'kabelis', 'kabeli', 'vads', 'ladetaj*', 'turetaj*', 'siksn*', 'rezerves',
-  'detala', 'uzlim*', 'futlar*', 'apvalk*', 'stativ*', 'apdrosinas*',
+  'detala', 'uzlim*', 'futral*', 'apvalk*', 'stativ*', 'apdrosinas*',
   'rudits stikls', 'ruditais stikls', 'ekrana aizsargs', 'lecu aizsarg*', 'kameras aizsarg*',
   // English
   'phone case', 'protective case', 'silicone case', 'leather case', 'magsafe case',
+  'techwoven case', 'finewoven case', 'tpu case', 'rugged case', 'armor case', 'magnetic case',
   'flip case', 'wallet case', 'book case', 'clear case', 'cover',
-  'bumper', 'folio', 'sleeve', 'pouch', 'holster',
+  'bumper', 'folio', 'sleeve', 'pouch', 'holster', 'ear tips', 'power adapter',
   'tempered glass', 'privacy glass', 'screen protector', 'lens protector', 'camera protector',
   'hydrogel', 'cable', 'charger', 'car holder', 'phone holder', 'wall mount',
   'watch strap', 'wristband', 'lanyard', 'replacement', 'spare part', 'servicepack',
-  'sticker', 'skin', '9h', '9d', '6d', '5d', '2.5d', '3d glass', 'armour glass', 'armor glass',
+  'sticker', 'skin', '9h', '9d', '3d glass', 'armour glass', 'armor glass',
   // Russian
-  'чехол', 'стекло', 'бронестекл*', 'пленк*', 'кабель', 'зарядк*', 'зарядное',
+  'чехол', 'чехл*', 'стекло', 'защитн* стекл*', 'стекло для', 'стекло на', 'бронестекл*', 'пленк*', 'кабель', 'зарядк*', 'зарядное',
   'ремеш*', 'держател*', 'накладк*', 'бампер', 'запчаст*', 'наклейк*', 'гидрогел*',
   // Polish / Lithuanian / Czech / German (very common in LV wholesale feeds)
-  'etui', 'szklo', 'obudowa', 'folia', 'dekl*', 'stikliuk*',
-  'pouzdro', 'ochrann*', 'kryt', 'hulle', 'handyhulle', 'panzerglas', 'schutzfolie',
+  'etui', 'szklo', 'folia', 'ladowark*', 'dekl*', 'stikliuk*',
+  'pouzdro', 'ochrann*', 'kryt', 'hulle', 'handyhulle', 'silikonhulle', 'schutzhulle',
+  'panzerglas', 'schutzfolie', 'displayschutzfolie',
 ];
 
 // Brands that exclusively make cases, screen protectors, and device accessories
@@ -71,7 +74,7 @@ export const ACCESSORY_BRANDS = [
   '3mk', 'esr', 'otterbox', 'uag', 'urban armor gear', 'pitaka', 'dux ducis',
   'wozinsky', 'forcell', 'tfo', 'bizon', 'arc pulse', 'torras', 'supcase',
   'mous', 'burga', 'casetify', 'rhinoshield', 'dbrand', 'moft', 'kwmobile',
-  'elago', 'catalyst', 'speck', 'benks', 'imoshion', 'roar',
+  'elago', 'catalyst', 'speck', 'benks', 'imoshion',
   'etteri', 'screenor', 'beline', 'goospery', 'zagg', 'skinarma', 'gear4',
   'x-doria', 'krusell', 'ideal of sweden', 'holdit', 'nudient',
   'cellularline', 'celly', 'puro', 'mocolo', 'hofi', 'i-blason',
@@ -86,7 +89,7 @@ export const ACCESSORY_PREPOSITIONS = [
 // Category leaf keywords that identify accessory / spare-part categories
 export const ACCESSORY_CATEGORY_LEAVES = [
   'aksesuar*', 'piederum*', 'aizsarg*', 'vacin*', 'macin*', 'stikl*', 'plev*', 'kabel*', 'ladetaj*',
-  'turetaj*', 'siksn*', 'rezerves', 'detal*', 'apvalk*', 'futlar*',
+  'turetaj*', 'siksn*', 'rezerves', 'detal*', 'apvalk*', 'futral*',
   'cases', 'covers', 'protectors', 'cables', 'chargers', 'accessories',
 ];
 
@@ -101,6 +104,21 @@ export const V2_ADDED_BRANDS = [
   'cellularline', 'celly', 'puro', 'mocolo', 'hofi', 'i-blason',
   'caseology', 'cyrill', 'decoded', 'mujjo',
 ];
+
+// Rule migrations introduced in rulesVersion 3 (v1.3.0)
+export const V3_REMOVED_STOPWORDS = ['stikl*', 'стекл*', '5d', '6d', '2.5d', 'obudowa', 'futlar*'];
+export const V3_REMOVED_BRANDS = ['roar'];
+export const V3_REMOVED_CATEGORIES = ['futlar*'];
+export const V3_ADDED_CATEGORIES = ['futral*'];
+export const V3_ADDED_STOPWORDS = [
+  'futral*',
+  'ekrana stikl*', 'kameras stikl*', 'stiklin*', 'stikli', '3d stikls', 'ekrana plev*',
+  'techwoven case', 'finewoven case', 'tpu case', 'rugged case', 'armor case', 'magnetic case',
+  'ear tips', 'power adapter',
+  'silikonhulle', 'schutzhulle', 'displayschutzfolie',
+  'чехл*', 'защитн* стекл*', 'стекло для', 'стекло на', 'ladowark*',
+];
+export const V3_ADDED_BRANDS = [];
 
 export const VALID_PER_PAGE = [0, 30, 50, 100, 200];
 export const VALID_VIEW_MODES = ['table', 'list', 'grid'];
@@ -189,6 +207,9 @@ export const CYRILLIC_UNIT_MAP = {
   'дюйм': 'inch',
   'дюйма': 'inch',
   'дюймов': 'inch',
+  'дюим': 'inch',
+  'дюима': 'inch',
+  'дюимов': 'inch',
   'colla': 'inch',
   'collas': 'inch',
   'collu': 'inch',
@@ -199,5 +220,5 @@ export const CYRILLIC_UNIT_MAP = {
 export const SPACE_COLLAPSE_CYRILLIC_RAW = new Set([
   'гб', 'тб', 'мб', 'кб', 'мгц', 'ггц', 'гц', 'вт', 'квт', 'мач', 'ач',
   'мм', 'см', 'кг', 'гр', 'мл', 'дб', 'лм', 'мп',
-  'дюйм', 'дюйма', 'дюймов', 'colla', 'collas', 'collu', 'inches',
+  'дюйм', 'дюйма', 'дюймов', 'дюим', 'дюима', 'дюимов', 'colla', 'collas', 'collu', 'inches',
 ]);

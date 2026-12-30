@@ -4,6 +4,33 @@ import { extractSkus } from '../core/tokenizer.js';
 
 const PAGE_SIZE = 38;
 
+const UNIT_PRICE_INLINE_RE =
+  /\(?\s*\d[\d\s.,]*\s*(?:€|eur\b)\s*\/\s*[a-zāčēģīķļņšūž0-9²³.]+\s*\)?/gi;
+
+export const USED_TITLE_RE =
+  /(?:^|[^a-zа-яёāčēģīķļņšūž0-9])(?:lietot(?:s|a|[aā]s|ais|ie|u)|atjaunot(?:s|a|[aā]s|ais|ie|u)|mazlietot(?:s|a|[aā]s|ais|ie|u)|ekspoz[iī]cij[a-zāčēģīķļņšūž]*|demo|used|refurb(?:ished)?|renewed|pre[\s-]?owned|open[\s-]*box|atv[eē]rt(?:s|a|[aā]s|ais|u)?\s+iepakojum(?:s|a|[aā]|u)?|nocenot(?:s|a|[aā]s|ais|ie|u)|b\/u|б\/у)(?=$|[^a-zа-яёāčēģīķļņšūž0-9])/i;
+
+export const USED_BADGE_RE = /^(?:lietots|lietota|lietotas|atjaunots|mazlietots|demo)$/i;
+
+export const OUT_OF_STOCK_RE =
+  /^(?:0(?=$|[^0-9])|[-–—]+$|nav(?=$|[^a-zа-яёāčēģīķļņšūž])|pa[sš]laik\s+nav|p[eē]c\s+pas[uū]t|uz\s+pas[uū]t[iī]jum|pas[uū]t[iī][sš]anai|izp[aā]rdot|out\s+of\s+stock)/i;
+
+export function stripCfChallengeParams(urlObj) {
+  const toDelete = [];
+  urlObj.searchParams.forEach((_val, key) => {
+    if (/^__cf_chl_/i.test(key)) toDelete.push(key);
+  });
+  for (const key of toDelete) {
+    urlObj.searchParams.delete(key);
+  }
+}
+
+export function validMinPrice(val) {
+  if (val == null || val === '' || typeof val === 'boolean') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null;
+}
+
 function absUrl(href, origin = 'https://www.salidzini.lv', allowDataImage = false) {
   const s = String(href || '').trim();
   if (!s) return '';
@@ -52,51 +79,133 @@ export function parseEuroNumber(text) {
   return Number.isFinite(val) && val >= 0 ? val : null;
 }
 
+function isUnitPriceSpan(el, txt, title) {
+  if (/(?:€|eur\b)\s*\/\s*[a-zāčēģīķļņšūž0-9²³]/i.test(txt)) return true;
+  if (/cena\s+par\s+/i.test(title)) return true;
+  if (/unit[_-]?price/i.test(el.className || '')) return true;
+  return false;
+}
+
 /**
- * Extract leading numeric price from `<data>` without reading child text like `PVN 0%` or `i`.
+ * Extract leading numeric price from `<data>` without reading child text like `PVN 0%`,
+ * unit-price spans (`€/kg`), or `Apkalpošanas maksa` fee spans.
  */
 function parsePriceElement(dataEl) {
-  if (!dataEl) return { price: null, badges: [] };
+  if (!dataEl) return { price: null, serviceFee: null, badges: [] };
   const badges = [];
   let leadText = '';
+  const fallbackPriceParts = [];
+  let serviceFee = null;
+  let serviceFeeTitle = '';
 
   for (const node of dataEl.childNodes) {
     if (node.nodeType === 3) {
       leadText += node.textContent;
     } else if (node.nodeType === 1) {
-      const txt = (node.textContent || '').trim();
+      const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
       const title = node.getAttribute('title') || '';
+
+      if (/apkalpo[sš]anas\s+maksa/i.test(title) || /apkalpo[sš]anas\s+maksa/i.test(txt)) {
+        const feeVal = parseEuroNumber(txt) ?? parseEuroNumber(title);
+        if (feeVal != null && feeVal > 0 && serviceFee === null) {
+          serviceFee = feeVal;
+          serviceFeeTitle = title || 'Apkalpošanas maksa';
+        }
+        continue;
+      }
+
+      if (isUnitPriceSpan(node, txt, title)) {
+        continue;
+      }
+
       if (/PVN\s*0%/i.test(txt)) {
         badges.push({ label: 'PVN 0%', title: 'PVN 0% (пометка Salidzini.lv)', tone: 'warn' });
+        continue;
       }
+
       if (/lojalit/i.test(title) || node.querySelector?.('img[alt*="loyalty"]')) {
         badges.push({ label: 'Lojalitātes', title: title || 'Lojalitātes pircēju cena', tone: 'info' });
+        continue;
       }
+
       if (node.tagName === 'IMG' && /flags\//i.test(node.getAttribute('src') || '')) {
         const flag = (node.getAttribute('alt') || '').toUpperCase();
         if (flag) badges.push({ label: flag, title: title || flag, tone: 'neutral' });
+        continue;
+      }
+
+      if (txt) {
+        fallbackPriceParts.push(txt);
       }
     }
   }
 
-  const price = parseEuroNumber(leadText.trim() || dataEl.textContent);
-  return { price, badges };
+  // Fallback for nested Apkalpošanas maksa span inside wrapper elements
+  if (serviceFee === null) {
+    for (const el of dataEl.querySelectorAll('[title]')) {
+      const title = el.getAttribute('title') || '';
+      if (/apkalpo[sš]anas\s+maksa/i.test(title)) {
+        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        const feeVal = parseEuroNumber(txt) ?? parseEuroNumber(title);
+        if (feeVal != null && feeVal > 0) {
+          serviceFee = feeVal;
+          serviceFeeTitle = title;
+          break;
+        }
+      }
+    }
+  }
+
+  if (serviceFee != null) {
+    badges.push({
+      label: `Apkalp. +${serviceFee.toFixed(2).replace('.', ',')} €`,
+      title: serviceFeeTitle || 'Apkalpošanas maksa',
+      tone: 'warn',
+    });
+  }
+
+  const cleanLead = leadText.replace(UNIT_PRICE_INLINE_RE, ' ').trim();
+  const cleanFallback = fallbackPriceParts.join(' ').replace(UNIT_PRICE_INLINE_RE, ' ').trim();
+  const price = parseEuroNumber(cleanLead) ?? parseEuroNumber(cleanFallback);
+  return { price, serviceFee, badges };
 }
 
-function extractShippingCost(text) {
+function matchEuroAmount(str) {
+  const m =
+    str.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur\b)/i) ||
+    str.match(/€\s*(\d+(?:[.,]\d{1,2})?)/);
+  if (!m) return null;
+  const val = Number(m[1].replace(',', '.'));
+  return Number.isFinite(val) && val >= 0 ? val : null;
+}
+
+export function extractShippingCost(text) {
   if (!text) return null;
   const s = String(text).replace(/\u00a0/g, ' ');
-  // "Bezmaksas piegāde no 50€" = free only ABOVE 50€, NOT a 50€ shipping fee!
-  if (/bezmaksas/i.test(s)) {
-    if (/bezmaksas(?:\s+pieg[aā]de)?\s+(?:no|virs|pas[uū]t[iī]jumiem\s+virs)\s+\d/i.test(s)) {
+  const freeMatch = s.match(/bezmaksas/i);
+  if (freeMatch) {
+    // Extract real shipping fee appearing BEFORE a conditional "bezmaksas ..." clause
+    // e.g. "Piegāde: 3.50€, bezmaksas virs 50€" -> 3.50
+    const beforeFree = s.slice(0, freeMatch.index);
+    const feeBefore = matchEuroAmount(beforeFree);
+    if (feeBefore != null && !/(?:virs|s[aā]kot|pirkum|pas[uū]t)/i.test(beforeFree)) {
+      return feeBefore;
+    }
+
+    // Any "bezmaksas" paired with a €/EUR amount or conditional threshold wording is NOT unconditional 0€
+    const afterFree = s.slice(freeMatch.index);
+    const hasEuroThreshold =
+      /\d+(?:[.,]\d{1,2})?\s*(?:€|eur\b)/i.test(s) ||
+      /€\s*\d/.test(s);
+    const hasConditionalKeyword =
+      /(?:^|[^a-zа-яёāčēģīķļņšūž])(?:no|virs|s[aā]kot|pirkum|pas[uū]t)/i.test(afterFree) &&
+      /\d/.test(afterFree);
+    if (hasEuroThreshold || hasConditionalKeyword) {
       return null;
     }
     return 0;
   }
-  const m = s.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur\b)/i) || s.match(/€\s*(\d+(?:[.,]\d{1,2})?)/);
-  if (!m) return null;
-  const val = Number(m[1].replace(',', '.'));
-  return Number.isFinite(val) && val >= 0 ? val : null;
+  return matchEuroAmount(s);
 }
 
 function parseDelivery(deliveryEl) {
@@ -123,7 +232,9 @@ function parseDelivery(deliveryEl) {
   if (truck) {
     const title = truck.getAttribute('title') || '';
     const rawSource = title || (truck.nextSibling?.nodeType === 3 ? truck.nextSibling.textContent : '');
-    const daysMatch = rawSource.match(/(\d+(?:\s*[-–]\s*\d+)?)\s*(?:darb|d\.d\.|d(?=$|[^a-zа-я]))/i);
+    const daysMatch = rawSource.match(
+      /(\d+(?:\s*[-–]\s*\d+)?)\s*(?:darb|d\.d\.|d(?=$|[^a-zа-яёāčēģīķļņšūž]))/i
+    );
     const daysLabel = daysMatch ? `${daysMatch[1].replace(/\s+/g, '')}d` : null;
     deliveryCost = extractShippingCost(rawSource);
 
@@ -137,7 +248,9 @@ function parseDelivery(deliveryEl) {
   const shopIcon = deliveryEl.querySelector('.fa-shop');
   if (shopIcon) {
     const title = shopIcon.getAttribute('title') || '';
-    const daysMatch = title.match(/(\d+(?:\s*[-–]\s*\d+)?)\s*(?:darb|d\.d\.|d(?=$|[^a-zа-я]))/i);
+    const daysMatch = title.match(
+      /(\d+(?:\s*[-–]\s*\d+)?)\s*(?:darb|d\.d\.|d(?=$|[^a-zа-яёāčēģīķļņšūž]))/i
+    );
     if (daysMatch) {
       parts.push(`🏪 ${daysMatch[1].replace(/\s+/g, '')}d`);
     } else if (title) {
@@ -148,10 +261,10 @@ function parseDelivery(deliveryEl) {
   const boxIcon = deliveryEl.querySelector('.fa-box');
   if (boxIcon) {
     const title = boxIcon.getAttribute('title') || '';
-    const cleanStock = title.replace(/^Noliktavā:\s*/i, '').trim();
+    const cleanStock = title.replace(/\s+/g, ' ').trim().replace(/^Noliktavā:\s*/i, '').trim();
     if (cleanStock) {
       stockText = cleanStock;
-      inStock = !/^(?:0(?=$|[^0-9])|nav(?=$|[^a-zа-я])|p[eē]c\s+pas[uū]t|out\s+of\s+stock)/i.test(cleanStock);
+      inStock = !OUT_OF_STOCK_RE.test(cleanStock);
       parts.push(`📦 ${cleanStock}`);
     } else {
       inStock = true;
@@ -186,8 +299,8 @@ function parseRating(shopEl) {
 
 function extractHighResImage(imgEl, origin) {
   if (!imgEl) return { image: '', fullImage: '' };
-  const rawSrc = imgEl.getAttribute('src') || '';
-  if (!rawSrc || rawSrc.includes('noimage_')) {
+  const rawSrc = (imgEl.getAttribute('src') || '').trim();
+  if (!rawSrc || /no[_-]?image/i.test(rawSrc)) {
     return { image: '', fullImage: '' };
   }
   const image = absUrl(rawSrc, origin, true);
@@ -196,7 +309,15 @@ function extractHighResImage(imgEl, origin) {
     try {
       const u = new URL(image);
       const d = u.searchParams.get('d');
-      if (d && /^https?:\/\//i.test(d)) fullImage = d;
+      const isHttps =
+        /^https:/i.test(origin) ||
+        (typeof window !== 'undefined' && window.location?.protocol === 'https:');
+      if (d && /^https:\/\//i.test(d)) {
+        fullImage = d;
+      } else if (d && /^http:\/\//i.test(d)) {
+        // On HTTPS pages, reject cleartext http:// merchant URLs so HoverZoom uses the HTTPS proxy thumbnail
+        fullImage = isHttps ? null : d;
+      }
     } catch {
       // ignore
     }
@@ -204,8 +325,21 @@ function extractHighResImage(imgEl, origin) {
   return { image, fullImage };
 }
 
-const USED_TITLE_RE =
-  /(?:^|[^a-zа-яāčēģīķļņšūž0-9])(?:lietot[aāisu]|atjaunot[aāisu]|used|refurbished|renewed|b\/u|б\/у)(?=$|[^a-zа-яāčēģīķļņšūž0-9])/i;
+function decodeSlugQuery(slug) {
+  let decoded = slug;
+  try {
+    decoded = decodeURIComponent(slug);
+  } catch {
+    // keep raw slug on malformed percent-encoding
+  }
+  // Decode literal "--" hyphens before converting single "-" word separators to spaces
+  return decoded
+    .replace(/--/g, '\u0000')
+    .replace(/-/g, ' ')
+    .replace(/\u0000/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 export const salidziniAdapter = {
   id: 'salidzini',
@@ -224,14 +358,33 @@ export const salidziniAdapter = {
     );
     if (!hasSiteDom) return 'other';
 
-    if ((path === '/' || path === '') && !urlObj.searchParams.get('q') && !doc.querySelector('main > article')) {
-      return 'home';
-    }
-    if (/^\/(veikals|veikali|kontakti|par-mums|noteikumi|privatums|reklama|jaunumi|palidziba|katalogs|akcijas)\b/i.test(path)) {
+    // Always exclude /veikals/ shop profile pages even if they render article elements
+    if (/^\/veikals(?:\/|$)/i.test(path)) {
       return 'other';
     }
-    // Require actual search-results DOM or /cena path — never hijack arbitrary subpages just because header has #search_form!
-    if (doc.querySelector('main > article') || doc.querySelector('main > .search-stats') || /^\/cena\b/i.test(path)) {
+
+    const hasResultsDom = Boolean(
+      doc.querySelector('main > article') || doc.querySelector('main > .search-stats')
+    );
+
+    if ((path === '/' || path === '') && !urlObj.searchParams.get('q') && !hasResultsDom) {
+      return 'home';
+    }
+
+    // Only exclude slash-delimited non-search routes (never hyphenated search slugs like /kontakti-rozete)
+    // or non-search .php routes (except /cena.php) when search results DOM is absent
+    const isNonSearchRoute =
+      /^\/(?:veikals|veikali|katalogs|akcijas|jaunumi|palidziba|kontakti|par-mums|noteikumi|privatums|reklama)(?:\/|$)/i.test(
+        path
+      ) ||
+      (/\.php$/i.test(path) && !/^\/cena\.php$/i.test(path));
+
+    if (isNonSearchRoute && !hasResultsDom) {
+      return 'other';
+    }
+
+    // Require actual search-results DOM or /cena(.php) path — never hijack arbitrary subpages
+    if (hasResultsDom || /^\/cena(?:\.php)?(?:\/|$)/i.test(path)) {
       return 'results';
     }
     return 'other';
@@ -243,12 +396,8 @@ export const salidziniAdapter = {
     const qParam = urlObj.searchParams.get('q');
     if (qParam) return qParam.trim();
     const path = (urlObj.pathname || '/').replace(/^\/+|\/+$/g, '');
-    if (path && path !== 'cena') {
-      try {
-        return decodeURIComponent(path).replace(/-/g, ' ').trim();
-      } catch {
-        return path.replace(/-/g, ' ').trim();
-      }
+    if (path && !/^cena(?:\.php)?$/i.test(path)) {
+      return decodeSlugQuery(path);
     }
     return '';
   },
@@ -262,14 +411,19 @@ export const salidziniAdapter = {
   },
 
   getServerMinPrice(urlObj) {
-    const cn = Number(urlObj.searchParams.get('cn') || '');
+    const raw = (urlObj.searchParams.get('cn') || '').trim().replace(',', '.');
+    if (!raw) return null;
+    const cn = Number(raw);
     return Number.isFinite(cn) && cn > 0 ? cn : null;
   },
 
   buildSearchUrl(query, hashPayload = '', serverMinPrice = null) {
-    let url = `/cena?q=${encodeURIComponent(query)}`;
-    if (serverMinPrice != null && serverMinPrice >= 1) {
-      url += `&cn=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    const cleanQuery = String(query ?? '').trim();
+    if (!cleanQuery) return '/';
+    let url = `/cena?q=${encodeURIComponent(cleanQuery)}`;
+    const floor = validMinPrice(serverMinPrice);
+    if (floor != null) {
+      url += `&cn=${encodeURIComponent(floor)}`;
     }
     return hashPayload ? `${url}#${hashPayload}` : url;
   },
@@ -278,8 +432,10 @@ export const salidziniAdapter = {
     const u = new URL(baseUrlObj.href);
     u.hash = '';
     u.searchParams.delete('offset');
-    if (minPrice != null && minPrice >= 1) {
-      u.searchParams.set('cn', String(Math.floor(minPrice)));
+    stripCfChallengeParams(u);
+    const floor = validMinPrice(minPrice);
+    if (floor != null) {
+      u.searchParams.set('cn', String(floor));
     } else {
       u.searchParams.delete('cn');
     }
@@ -289,6 +445,7 @@ export const salidziniAdapter = {
   buildPageUrl(pageNumber, baseUrlObj) {
     const u = new URL(baseUrlObj.href);
     u.hash = '';
+    stripCfChallengeParams(u);
     if (pageNumber <= 1) {
       u.searchParams.delete('offset');
     } else {
@@ -298,17 +455,23 @@ export const salidziniAdapter = {
   },
 
   buildVariantSearchUrl(variantQuery, origin = 'https://www.salidzini.lv', serverMinPrice = null) {
-    let url = `${origin}/cena?q=${encodeURIComponent(variantQuery)}`;
-    if (serverMinPrice != null && serverMinPrice >= 1) {
-      url += `&cn=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    const cleanQuery = String(variantQuery ?? '').trim();
+    if (!cleanQuery) return `${origin}/`;
+    let url = `${origin}/cena?q=${encodeURIComponent(cleanQuery)}`;
+    const floor = validMinPrice(serverMinPrice);
+    if (floor != null) {
+      url += `&cn=${encodeURIComponent(floor)}`;
     }
     return url;
   },
 
   buildCrossSiteUrl(query, hashPayload = '', serverMinPrice = null) {
-    let url = `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(query)}`;
-    if (serverMinPrice != null && serverMinPrice >= 1) {
-      url += `&p1=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    const cleanQuery = String(query ?? '').trim();
+    if (!cleanQuery) return 'https://www.kurpirkt.lv/';
+    let url = `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(cleanQuery)}`;
+    const floor = validMinPrice(serverMinPrice);
+    if (floor != null) {
+      url += `&p1=${encodeURIComponent(floor)}`;
     }
     return hashPayload ? `${url}#${hashPayload}` : url;
   },
@@ -317,6 +480,12 @@ export const salidziniAdapter = {
     const urlObj = new URL(sourceUrl);
     const origin = urlObj.origin;
     const currentPageNum = this.getCurrentPageNumber(doc, urlObj);
+    const queryWords = new Set(
+      this.getCurrentQuery(doc, urlObj)
+        .toLowerCase()
+        .split(/[^a-zа-яёāčēģīķļņšūž0-9]+/i)
+        .filter(Boolean)
+    );
     const articles = doc.querySelectorAll('main > article');
     const items = [];
 
@@ -355,15 +524,18 @@ export const salidziniAdapter = {
       }
 
       const dataEl = productLink.querySelector('data');
-      const { price, badges } = parsePriceElement(dataEl);
+      const { price, serviceFee, badges } = parsePriceElement(dataEl);
       const imgEl = productLink.querySelector('img.main');
       const { image, fullImage } = extractHighResImage(imgEl, origin);
       const delivery = parseDelivery(productLink.querySelector('div.delivery'));
 
       const isRecommended = productLink.classList.contains('recommended');
-      const hasUsedBadge = Array.from(titleEl?.querySelectorAll('b, span') || []).some((el) =>
-        /^lietot/i.test((el.textContent || '').trim())
-      );
+      const hasUsedBadge = Array.from(titleEl?.querySelectorAll('b, span') || []).some((el) => {
+        const txt = (el.textContent || '').trim();
+        if (!USED_BADGE_RE.test(txt)) return false;
+        if (el.tagName === 'B' && queryWords.has(txt.toLowerCase())) return false;
+        return true;
+      });
       const isUsed = hasUsedBadge || USED_TITLE_RE.test(title);
       if (isUsed && !badges.some((b) => b.label === 'Lietots')) {
         badges.push({ label: 'Lietots', title: 'Lietota prece (б/у)', tone: 'danger' });
@@ -385,6 +557,7 @@ export const salidziniAdapter = {
         rating,
         reviews,
         price,
+        serviceFee,
         badges,
         category,
         image,
@@ -404,7 +577,12 @@ export const salidziniAdapter = {
     if (statsEl) {
       const text = statsEl.textContent || '';
       const precesMatch = text.match(/(\d+(?:\s+\d+)*)\s+prece/i);
-      if (precesMatch) totalItems = Number(precesMatch[1].replace(/\s+/g, '')) || totalItems;
+      if (precesMatch) {
+        const parsedTotal = Number(precesMatch[1].replace(/\s+/g, ''));
+        if (Number.isFinite(parsedTotal) && parsedTotal >= 0) {
+          totalItems = parsedTotal;
+        }
+      }
     }
 
     const pagingEl = doc.querySelector('main > div.paging');
@@ -423,7 +601,10 @@ export const salidziniAdapter = {
       }
       const noMatch = pagingText.match(/no\s+(\d+(?:\s+\d+)*)/i);
       if (noMatch) {
-        totalItems = Number(noMatch[1].replace(/\s+/g, '')) || totalItems;
+        const parsedTotal = Number(noMatch[1].replace(/\s+/g, ''));
+        if (Number.isFinite(parsedTotal) && parsedTotal >= 0) {
+          totalItems = parsedTotal;
+        }
       }
     }
 

@@ -15,12 +15,20 @@ const DIACRITICS_MAP = {
 export function stripDiacritics(str) {
   if (!str) return '';
   let out = '';
-  const lower = String(str).toLowerCase();
+  const lower = String(str).normalize('NFC').toLowerCase();
   for (let i = 0; i < lower.length; i++) {
     const ch = lower[i];
-    out += DIACRITICS_MAP[ch] ?? ch;
+    if (ch === 'й') {
+      // Preserve Cyrillic 'й' (U+0439) across NFD diacritic stripping
+      out += '\uE001';
+    } else {
+      out += DIACRITICS_MAP[ch] ?? ch;
+    }
   }
-  return out.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return out
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\uE001/g, 'й');
 }
 
 /**
@@ -45,7 +53,7 @@ export function cleanNonDecimalDots(str) {
 export function normalizeUnit(unit) {
   const raw = stripDiacritics(unit).trim();
   if (raw === '"' || raw === "''" || raw === '″' || raw === '”') return 'inch';
-  if (raw === 'mt/s' || raw === 'mts') return 'mhz';
+  if (/^mt\s*\/\s*s$/.test(raw) || raw === 'mts') return 'mhz';
   const u = raw.replace(/[^a-zа-я0-9"]/g, '');
   if (u === '"') return 'inch';
   if (CYRILLIC_UNIT_MAP[u]) return CYRILLIC_UNIT_MAP[u];
@@ -56,7 +64,7 @@ export function normalizeUnit(unit) {
 export function normalizeForPhrase(str) {
   return cleanNonDecimalDots(
     stripDiacritics(str)
-      .replace(/(\d+)\s*(?:mt\/s|mts)(?=$|[^a-zа-я0-9])/gi, '$1mhz')
+      .replace(/(\d+)\s*(?:mt\s*\/\s*s|mts|mhz)(?=$|[^a-zа-я0-9])/gi, '$1mhz')
       .replace(/(\d+),(\d{1,2})(?!\d)/g, '$1.$2')
       .replace(/[""„“«»″”]/g, '"')
       .replace(/[–—−-]+/g, ' ')
@@ -66,28 +74,47 @@ export function normalizeForPhrase(str) {
     .trim();
 }
 
-// Bidirectional tech synonym canonicalization (applied to BOTH indexed titles AND user queries!)
-const SYNONYM_RULES = [
-  [/(?:^|[^a-zа-я0-9])(?:usb[\s-]?c|type[\s-]?c|usbc|typec)(?=$|[^a-zа-я0-9])/g, 'usbc'],
-  [/(?:^|[^a-zа-я0-9])(?:wi[\s-]?fi|wifi)(?=$|[^a-zа-я0-9])/g, 'wifi'],
-  [/(?:^|[^a-zа-я0-9])(?:micro[\s-]?sd|microsd)(?=$|[^a-zа-я0-9])/g, 'microsd'],
-  [/(?:^|[^a-zа-я0-9])(?:so[\s-]?dimm|sodimm)(?=$|[^a-zа-я0-9])/g, 'sodimm'],
-  [/(?:^|[^a-zа-я0-9])(?:blue[\s-]?tooth|bluetooth)(?=$|[^a-zа-я0-9])/g, 'bluetooth'],
-  [/(?:^|[^a-zа-я0-9])(?:full[\s-]?hd|fhd|1080p)(?=$|[^a-zа-я0-9])/g, 'fhd'],
-  [/(?:^|[^a-zа-я0-9])(?:4k|uhd|2160p)(?=$|[^a-zа-я0-9])/g, '4k'],
-  [/(?:^|[^a-zа-я0-9])(?:m\.?2|m2)(?=$|[^a-zа-я0-9])/g, 'm2'],
+// Bidirectional tech synonym definitions (zero lookbehinds, Safari iOS 15+ safe)
+const SYNONYM_DEFS = [
+  ['usb[\\s-]?(?:(?:type|veids)[\\s-]?)?c|type[\\s-]?c|usbc|typec', 'usbc'],
+  ['wi[\\s-]?fi|wifi', 'wifi'],
+  ['micro[\\s-]?sd|microsd', 'microsd'],
+  ['so[\\s-]?dimm|sodimm', 'sodimm'],
+  ['blue[\\s-]?tooth|bluetooth|bt', 'bluetooth'],
+  ['full[\\s-]?hd|fhd|1080p', 'fhd'],
+  ['qhd|1440p', 'qhd'],
+  ['4k|uhd|2160p', '4k'],
+  ['m\\.?2|m2', 'm2'],
 ];
 
+// Strictly anchored (^...$) rules for canonicalizeSynonym() so multi-word phrases like
+// "airpods usb-c", "kingston sodimm", "wifi-6", or "m.2-2280" NEVER collapse/truncate!
+const EXACT_SYNONYM_RULES = SYNONYM_DEFS.map(
+  ([pat, canonical]) => [new RegExp(`^(?:${pat})$`), canonical]
+);
+
+// Phrase-level rules for buildSearchIndex() to tag titles containing tech synonyms
+const PHRASE_SYNONYM_RULES = SYNONYM_DEFS.map(
+  ([pat, canonical]) => [
+    new RegExp(`(?:^|[^a-zа-я0-9])(?:${pat})(?=$|[^a-zа-я0-9])`),
+    canonical,
+  ]
+);
+
+// Short model suffix tokens safe to join after a model number ("5070" + "ti" -> "5070ti", "14900" + "hx" -> "14900hx")
+const MODEL_SUFFIX_TOKENS = new Set([
+  'ti', 'xt', 'xtx', 'hx', 'hs', 'kf', 'ks', 'oc', 'se', 'fe',
+  'pro', 'max', 'ultra', 'mini', 'plus', 'super',
+]);
+
 /**
- * Return canonical synonym token if `term` matches one of our bidirectional tech synonym groups.
+ * Return canonical synonym token ONLY if the entire `term` is an exact synonym match.
  */
 export function canonicalizeSynonym(term) {
-  const clean = stripDiacritics(term || '').trim();
+  const clean = stripDiacritics(term || '').replace(/\s+/g, ' ').trim();
   if (!clean) return null;
-  for (const [re, canonical] of SYNONYM_RULES) {
-    re.lastIndex = 0;
+  for (const [re, canonical] of EXACT_SYNONYM_RULES) {
     if (re.test(clean)) {
-      re.lastIndex = 0;
       return canonical;
     }
   }
@@ -103,7 +130,7 @@ export function buildSearchIndex(text) {
 
   let pre = clean
     .replace(/(\d+(?:[.,]\d+)?)\s*(?:''|"|″|”)/g, '$1inch ')
-    .replace(/(\d+)\s*mt\/s(?=$|[^a-zа-я0-9])/g, '$1mhz $1mts')
+    .replace(/(\d+)\s*mt\s*\/\s*s(?=$|[^a-zа-я0-9])/g, '$1mhz $1mts')
     .replace(/[–—−]/g, '-');
 
   // Preserve decimal commas like 3,5mm or 2,0Ah or 15,6inch (not 8,16GB / 8,64GB)
@@ -137,12 +164,14 @@ export function buildSearchIndex(text) {
   }
 
   // Extract kit patterns: "2x8GB", "2x16 GB", "2х8гб", "2x2.0Ah"
+  // Bound multiplier <= 16 so CPU models like "9600 X 32 GB" never produce bogus "9600x32gb"
   const kitRe = /(?:^|[^a-zа-я0-9])(\d+)\s*[xх×*]\s*(\d+(?:\.\d+)?)\s*([a-zа-я]+)(?=$|[^a-zа-я0-9])/g;
   while ((m = kitRe.exec(pre)) !== null) {
     const count = m[1];
+    const countNum = Number(count);
     const val = m[2];
     const unit = normalizeUnit(m[3]);
-    if (KNOWN_UNITS.has(unit)) {
+    if (countNum >= 1 && countNum <= 16 && KNOWN_UNITS.has(unit)) {
       tokens.add(`${count}x${val}${unit}`);
       tokens.add(`${val}${unit}`);
       tokens.add(`${count}x${val}`);
@@ -150,12 +179,20 @@ export function buildSearchIndex(text) {
   }
 
   // Apply bidirectional synonym canonical tags
-  for (const [re, canonical] of SYNONYM_RULES) {
-    re.lastIndex = 0;
+  for (const [re, canonical] of PHRASE_SYNONYM_RULES) {
     if (re.test(pre)) {
       tokens.add(canonical);
     }
-    re.lastIndex = 0;
+  }
+
+  // Index versioned/form-factor synonym compounds ("Wi-Fi 6" -> "wifi6", "Wi-Fi 6E" -> "wifi6e", "M.2 2280" -> "m22280")
+  const wifiVerRe = /(?:^|[^a-zа-я0-9])wi[\s-]?fi[\s-]*(\d+[a-z]?)(?=$|[^a-zа-я0-9])/g;
+  while ((m = wifiVerRe.exec(pre)) !== null) {
+    tokens.add(`wifi${m[1]}`);
+  }
+  const m2FormRe = /(?:^|[^a-zа-я0-9])m\.?2[\s-]*(\d{4})(?=$|[^a-zа-я0-9])/g;
+  while ((m = m2FormRe.exec(pre)) !== null) {
+    tokens.add(`m2${m[1]}`);
   }
 
   // Split on punctuation separators, preserving decimal dots (lookbehind-free)
@@ -199,7 +236,7 @@ export function buildSearchIndex(text) {
       }
     }
 
-    // Handle adjacent separated tokens: "8" + "gb" -> "8gb", "rtx" + "4070" -> "rtx4070"
+    // Handle adjacent separated tokens: "8" + "gb" -> "8gb", "5070" + "ti" -> "5070ti", "rtx" + "4070" -> "rtx4070"
     if (i + 1 < rawParts.length) {
       const nextPart = rawParts[i + 1];
       const nextUnit = normalizeUnit(nextPart);
@@ -207,12 +244,21 @@ export function buildSearchIndex(text) {
         const joined = `${part}${nextUnit}`;
         tokens.add(joined);
         addUnitAliases(tokens, part, nextUnit);
+      } else if (/^\d+$/.test(part) && MODEL_SUFFIX_TOKENS.has(nextPart)) {
+        tokens.add(`${part}${nextPart}`);
       } else if (/^[a-zа-я]{1,12}$/.test(part) && /^\d+(?:\.\d+)?$/.test(nextPart)) {
         tokens.add(`${part}${nextPart}`);
       } else if (/^[a-zа-я]{2,12}$/.test(part) && /^[a-zа-я0-9]{1,6}$/.test(nextPart)) {
         const pairCanon = canonicalizeSynonym(`${part} ${nextPart}`);
         if (pairCanon) {
           tokens.add(pairCanon);
+          tokens.add(`${part}${nextPart}`);
+        }
+      }
+      if (MODEL_SUFFIX_TOKENS.has(nextPart)) {
+        const tailNum = part.match(/^[a-zа-я]{1,12}(\d+)$/);
+        if (tailNum) {
+          tokens.add(`${tailNum[1]}${nextPart}`);
           tokens.add(`${part}${nextPart}`);
         }
       }
@@ -244,28 +290,50 @@ const NON_SKU_PATTERNS = [
   /^\d+(?:GB|TB|MB|KB|MHZ|GHZ|HZ|MT|MTS|W|KW|V|A|AH|MAH|MM|CM|KG|MP|FPS|RPM|DB|LM|NM|K|DPI|MBPS|GBPS|TBW|INCH)$/i,
   /^\d+X\d+(?:GB|TB|MB|AH|W|MM)?$/i,
   /^\d+-\d+(?:HZ|V|W|MM|INCH)$/i,
-  /^DDR[3456](?:-\d{3,5})?$/i,
-  /^CL\d{2}(?:-\d{2}){1,3}$/i,
-  /^80PLUS(?:-[A-Z]+)?$/i,
-  /^(?:GDDR[567]X?|LPDDR[45]X?|PCI[E]?[345]|GEN[345]|USB[234]|HDMI\d|DP\d|WIFI\dE?|BT\d|5G|4G|LTE|4K|8K|2K|QHD|UHD|FHD|HD|IP\d{2}|CL\d{2}|ATX\d|WIN\d{1,2}|OS\d+|M[1234]|A\d{2}|S\d{2}|I[3579]-\d{4,5}[A-Z]{0,2}|R[3579]-\d{4}[A-Z]{0,2})$/i,
+  /^\d{2,3}-?PIN$/i,
+  /^PC[2345]L?-\d{4,5}[A-Z]{0,2}$/i,
+  /^(?:(?:SO|U|R|LR)?-?DIMM(?:-\d+)?|\d+-?PIN-?(?:SO)?DIMM)$/i,
+  /^(?:LP|G)?DDR[234567]X?(?:-[A-Z0-9]+)*$/i,
+  /^CL\d{1,2}(?:-\d{1,3})*$/i,
+  /^80\+?PLUS(?:-[A-Z0-9]+)*$/i,
+  /^(?:PCI[E]?[345]|GEN[345]|USB[234]|HDMI\d|DP\d|WIFI\dE?|BT\d|5G|4G|LTE|4K|8K|2K|QHD|UHD|FHD|HD|IP\d{2}|ATX\d|WIN\d{1,2}|OS\d+|M[1234]|A\d{2}|S\d{2}|I[3579]-\d{4,5}[A-Z]{0,2}|R[3579]-\d{4}[A-Z]{0,2})$/i,
   /^(?:RTX|GTX|RX|ARC)\d{3,4}(?:TI|XT|XTX|SUPER)?$/i,
   /^\d{3,4}X\d{3,4}[PI]?$/i,
   /^20\d{2}$/,
 ];
 
+// Modern Apple SKUs can have a single digit (e.g. MHRX4HX/A, MJRR4HX/A, MFHP4ZM/A, MFHP4ZM-A)
+const APPLE_SKU_RE = /^[A-Z]{3,5}\d[A-Z0-9]{1,3}(?:\/[A-Z]{1,2}|-[A-Z])?$/;
+
+function scoreSku(raw, core, isAppleSku) {
+  let score = Math.min(core.length, 20);
+  if (/\/[A-Z]{1,2}$/.test(raw)) score += 25;
+  else if (isAppleSku && /-[A-Z]$/.test(raw)) score += 20;
+  if (core.includes('.')) score += 15;
+  if (core.length >= 10) score += 12;
+  // Count alpha<->digit transitions (real OEM SKUs like KVR56U46BS8-16 have many)
+  const segs = core.match(/[A-Z]+|\d+/g) || [];
+  score += Math.min(12, segs.length * 2);
+  if (/^[A-Z]{2,5}\d/.test(core)) score += 6;
+  // Deprioritize short single-letter distributor codes like A415-21D
+  if (/^[A-Z]\d{2,4}-[A-Z0-9]{2,4}$/.test(core) && core.length <= 9) score -= 8;
+  return score;
+}
+
 /**
  * Extract likely manufacturer SKU / part numbers from a product title.
- * Handles hyphenated SKUs (KF560C36BBEAK2-16, ROG-STRIX-RTX4070-O12G-GAMING),
- * Apple SKUs (MTP03PX/A), and dotted Acer/HP SKUs (NX.K9XEL.002).
- * Never extracts trailing-hyphen garbage ("RTX4070-", "256GB-") or spec strings ("DDR5-6000").
+ * Handles hyphenated SKUs (KF560C36BBEAK2-16, KVR56U46BS8-16, ROG-STRIX-RTX4070-O12G-GAMING),
+ * Apple SKUs (MTP03PX/A, MHRX4HX/A, MFHP4ZM-A, MHRX4HX/A-APPLE), and dotted Acer/HP SKUs (NX.K9XEL.002).
+ * Prioritizes real manufacturer SKUs over short distributor codes and rejects RAM/PSU spec tokens.
  */
 export function extractSkus(title) {
   if (!title) return [];
-  const candidates = title.match(/\b[A-Z0-9][A-Z0-9.-]{4,32}[A-Z0-9](?:\/[A-Z]{1,2})?\b/g) || [];
-  const skus = [];
+  const candidates = title.match(/\b[A-Z0-9][A-Z0-9.-]{4,32}[A-Z0-9](?:\/[A-Z]{1,2})?(?:-APPLE)?\b/g) || [];
+  const scored = [];
   const seen = new Set();
 
-  for (const raw of candidates) {
+  for (const rawCand of candidates) {
+    const raw = rawCand.replace(/-APPLE$/, '');
     const core = raw.replace(/\/[A-Z]{1,2}$/, '');
     if (core.length < 6) continue;
     if (/[-.]{2}|^[-.]|[-.]$/.test(core)) continue;
@@ -274,7 +342,8 @@ export function extractSkus(title) {
 
     const letters = (core.match(/[A-Z]/g) || []).length;
     const digits = (core.match(/\d/g) || []).length;
-    if (letters < 2 || digits < 2) continue;
+    const isAppleSku = APPLE_SKU_RE.test(raw);
+    if (letters < 2 || (digits < 2 && !(isAppleSku && digits >= 1))) continue;
     if (NON_SKU_PATTERNS.some((re) => re.test(core))) continue;
     if (!core.includes('-') && !core.includes('.') && digits < 3 && (letters < 4 || core.length < 7)) continue;
     if (/^(?:IPHONE|GALAXY|XIAOMI|REDMI|POCO|PIXEL|RYZEN|INTEL|CORE|GEFORCE|RADEON|THINKPAD|IDEAPAD|MACBOOK|PROBOOK|ELITEBOOK)\d+[A-Z]*$/i.test(core)) {
@@ -284,10 +353,11 @@ export function extractSkus(title) {
     const key = raw.toUpperCase();
     if (!seen.has(key)) {
       seen.add(key);
-      skus.push(raw);
+      scored.push({ raw, score: scoreSku(raw, core, isAppleSku) });
     }
   }
-  return skus.slice(0, 2);
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 2).map((s) => s.raw);
 }
 
 /**

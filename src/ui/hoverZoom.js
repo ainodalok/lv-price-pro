@@ -1,5 +1,5 @@
-// Desktop hover-zoom preview (smart viewport clamping, zero detached-node leaks, hybrid-touchscreen safe)
-// + Mobile/Click Lightbox. Pure DOM APIs (zero innerHTML).
+// Desktop hover-zoom preview (smart viewport clamping, progressive thumb->hi-res swap, zero blank-box flash)
+// + Mobile/Keyboard/Click Lightbox. Pure DOM APIs (zero innerHTML).
 
 import { h, safeUrl } from './dom.js';
 
@@ -12,6 +12,7 @@ export class HoverZoomController {
     this.popCaption = null;
     this.popPrice = null;
     this.lightbox = null;
+    this.lbImgWrap = null;
     this.lbImg = null;
     this.lbTitle = null;
     this.lbShop = null;
@@ -19,6 +20,8 @@ export class HoverZoomController {
     this.lbLink = null;
     this.activeTarget = null;
     this.hideTimer = null;
+    this._popToken = 0;
+    this._lbToken = 0;
 
     this._onWindowScroll = () => this.hidePopover();
     this._onWindowKeydown = (e) => {
@@ -33,7 +36,11 @@ export class HoverZoomController {
   }
 
   initElements() {
-    this.popImg = h('img', { className: 'lvpp-zoom-img', alt: '' });
+    this.popImg = h('img', {
+      className: 'lvpp-zoom-img',
+      alt: '',
+      referrerPolicy: 'no-referrer',
+    });
     this.popCaption = h('div', { className: 'lvpp-zoom-caption' });
     this.popPrice = h('div', { className: 'lvpp-zoom-price' });
     this.popover = h(
@@ -44,7 +51,12 @@ export class HoverZoomController {
     );
     this.root.appendChild(this.popover);
 
-    this.lbImg = h('img', { className: 'lvpp-lightbox-img', alt: '' });
+    this.lbImg = h('img', {
+      className: 'lvpp-lightbox-img',
+      alt: '',
+      referrerPolicy: 'no-referrer',
+    });
+    this.lbImgWrap = h('div', { className: 'lvpp-lightbox-img-wrap' }, this.lbImg);
     this.lbTitle = h('div', { className: 'lvpp-lightbox-title' });
     this.lbShop = h('span', { className: 'lvpp-lightbox-shop' });
     this.lbPrice = h('span', { className: 'lvpp-lightbox-price' });
@@ -65,7 +77,7 @@ export class HoverZoomController {
         'div',
         { className: 'lvpp-lightbox-card' },
         h('button', { className: 'lvpp-lightbox-close', type: 'button', 'aria-label': 'Закрыть' }, '✕'),
-        h('div', { className: 'lvpp-lightbox-img-wrap' }, this.lbImg),
+        this.lbImgWrap,
         h(
           'div',
           { className: 'lvpp-lightbox-info' },
@@ -84,13 +96,29 @@ export class HoverZoomController {
     });
   }
 
+  _extractPayload(thumb) {
+    return {
+      zoomSrc: thumb.getAttribute('data-zoom-src') || '',
+      thumbSrc: thumb.getAttribute('data-thumb-src') || '',
+      title: thumb.getAttribute('data-zoom-title') || '',
+      price: thumb.getAttribute('data-zoom-price') || '',
+      shop: thumb.getAttribute('data-zoom-shop') || '',
+      url: thumb.getAttribute('data-zoom-url') || '',
+    };
+  }
+
+  _openFromThumb(thumb) {
+    this.hidePopover();
+    this.openLightbox(this._extractPayload(thumb));
+  }
+
   bindEvents() {
     // Rely strictly on e.pointerType === 'mouse' so hybrid touchscreens never permanently break hover-zoom
     this.root.addEventListener('pointerover', (e) => {
       if (e.pointerType !== 'mouse' || !this.getEnabled()) return;
-      const thumb = e.target?.closest?.('[data-zoom-src]');
+      const thumb = e.target?.closest?.('.lvpp-thumb-btn, [data-zoom-src]');
       if (!thumb) return;
-      const src = thumb.getAttribute('data-zoom-src');
+      const src = thumb.getAttribute('data-zoom-src') || thumb.getAttribute('data-thumb-src');
       if (!src) return;
       clearTimeout(this.hideTimer);
       this.activeTarget = thumb;
@@ -109,9 +137,9 @@ export class HoverZoomController {
 
     this.root.addEventListener('pointerout', (e) => {
       if (!this.activeTarget) return;
-      const leftThumb = e.target?.closest?.('[data-zoom-src]');
+      const leftThumb = e.target?.closest?.('.lvpp-thumb-btn, [data-zoom-src]');
       if (leftThumb === this.activeTarget) {
-        const rel = e.relatedTarget?.closest?.('[data-zoom-src]');
+        const rel = e.relatedTarget?.closest?.('.lvpp-thumb-btn, [data-zoom-src]');
         if (rel !== this.activeTarget) {
           this.hideTimer = setTimeout(() => this.hidePopover(), 40);
         }
@@ -119,18 +147,22 @@ export class HoverZoomController {
     });
 
     this.root.addEventListener('click', (e) => {
-      const thumb = e.target?.closest?.('[data-zoom-src]');
+      const thumb = e.target?.closest?.('.lvpp-thumb-btn, [data-zoom-src]');
       if (!thumb) return;
+      if (!thumb.getAttribute('data-zoom-src') && !thumb.getAttribute('data-thumb-src')) return;
       e.preventDefault();
       e.stopPropagation();
-      this.hidePopover();
-      this.openLightbox({
-        src: thumb.getAttribute('data-zoom-src') || '',
-        title: thumb.getAttribute('data-zoom-title') || '',
-        price: thumb.getAttribute('data-zoom-price') || '',
-        shop: thumb.getAttribute('data-zoom-shop') || '',
-        url: thumb.getAttribute('data-zoom-url') || '',
-      });
+      this._openFromThumb(thumb);
+    });
+
+    this.root.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const thumb = e.target?.closest?.('.lvpp-thumb-btn, [data-zoom-src]');
+      if (!thumb) return;
+      if (!thumb.getAttribute('data-zoom-src') && !thumb.getAttribute('data-thumb-src')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this._openFromThumb(thumb);
     });
 
     window.addEventListener('scroll', this._onWindowScroll, { passive: true });
@@ -139,19 +171,68 @@ export class HoverZoomController {
 
   destroy() {
     clearTimeout(this.hideTimer);
+    this._popToken++;
+    this._lbToken++;
     this.hidePopover();
     this.closeLightbox();
     window.removeEventListener('scroll', this._onWindowScroll);
     window.removeEventListener('keydown', this._onWindowKeydown);
   }
 
-  showPopover(thumb, cx, cy) {
-    const src = safeUrl(thumb.getAttribute('data-zoom-src'), true);
-    if (!src) return;
-    if (this.popImg.getAttribute('src') !== src) {
-      this.popImg.removeAttribute('src');
-      this.popImg.setAttribute('src', src);
+  _loadProgressiveImage(imgEl, { zoomSrc, thumbSrc, isCurrent, onBothFailed }) {
+    const cleanZoom = safeUrl(zoomSrc, true);
+    const cleanThumb = safeUrl(thumbSrc, true);
+    const initialSrc = cleanThumb || cleanZoom;
+    if (!initialSrc) {
+      onBothFailed?.();
+      return false;
     }
+
+    imgEl.referrerPolicy = 'no-referrer';
+    imgEl.style.display = '';
+    imgEl.onerror = () => {
+      if (!isCurrent()) return;
+      const cur = imgEl.getAttribute('src') || '';
+      if (cleanThumb && cur !== cleanThumb) {
+        imgEl.setAttribute('src', cleanThumb);
+      } else {
+        onBothFailed?.();
+      }
+    };
+
+    if (imgEl.getAttribute('src') !== initialSrc) {
+      imgEl.setAttribute('src', initialSrc);
+    }
+
+    if (cleanZoom && cleanZoom !== initialSrc) {
+      const preload = new Image();
+      preload.referrerPolicy = 'no-referrer';
+      preload.onload = () => {
+        if (!isCurrent()) return;
+        if (preload.naturalWidth > 0) {
+          imgEl.setAttribute('src', cleanZoom);
+        }
+      };
+      preload.onerror = () => {
+        // Silently keep cached thumbnail without flashing a white box
+      };
+      preload.src = cleanZoom;
+    }
+    return true;
+  }
+
+  showPopover(thumb, cx, cy) {
+    const token = ++this._popToken;
+    const ok = this._loadProgressiveImage(this.popImg, {
+      zoomSrc: thumb.getAttribute('data-zoom-src') || '',
+      thumbSrc: thumb.getAttribute('data-thumb-src') || '',
+      isCurrent: () => this._popToken === token && this.activeTarget === thumb && thumb.isConnected,
+      onBothFailed: () => {
+        if (this._popToken === token) this.hidePopover();
+      },
+    });
+    if (!ok) return;
+
     this.popCaption.textContent = thumb.getAttribute('data-zoom-title') || '';
     this.popPrice.textContent = thumb.getAttribute('data-zoom-price') || '';
     this.popover.classList.add('is-visible');
@@ -186,20 +267,29 @@ export class HoverZoomController {
 
   hidePopover() {
     clearTimeout(this.hideTimer);
+    this._popToken++;
     this.activeTarget = null;
     this.popover?.classList.remove('is-visible');
   }
 
-  openLightbox({ src, title, price, shop, url }) {
-    const cleanSrc = safeUrl(src, true);
-    if (!cleanSrc) return;
-    if (this.lbImg.getAttribute('src') !== cleanSrc) {
-      this.lbImg.removeAttribute('src');
-      this.lbImg.setAttribute('src', cleanSrc);
-    }
-    this.lbTitle.textContent = title;
-    this.lbShop.textContent = shop;
-    this.lbPrice.textContent = price;
+  openLightbox({ zoomSrc, thumbSrc, src, title, price, shop, url }) {
+    const token = ++this._lbToken;
+    this.lbImgWrap.style.display = '';
+    const ok = this._loadProgressiveImage(this.lbImg, {
+      zoomSrc: zoomSrc || src || '',
+      thumbSrc: thumbSrc || '',
+      isCurrent: () => this._lbToken === token && this.lightbox?.classList.contains('is-open'),
+      onBothFailed: () => {
+        if (this._lbToken === token) {
+          this.lbImgWrap.style.display = 'none';
+        }
+      },
+    });
+    if (!ok) return;
+
+    this.lbTitle.textContent = title || '';
+    this.lbShop.textContent = shop || '';
+    this.lbPrice.textContent = price || '';
     const cleanUrl = safeUrl(url, false);
     if (cleanUrl) {
       this.lbLink.setAttribute('href', cleanUrl);
@@ -211,6 +301,7 @@ export class HoverZoomController {
   }
 
   closeLightbox() {
+    this._lbToken++;
     this.lightbox?.classList.remove('is-open');
   }
 }

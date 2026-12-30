@@ -11,9 +11,10 @@ import {
   isSafeRegexPattern,
   parseQuery,
 } from '../src/core/queryParser.js';
-import { isChallengeDocument } from '../src/core/safety.js';
+import { classifyResponseError, isChallengeDocument } from '../src/core/safety.js';
 import { mergeSettings } from '../src/core/storage.js';
 import { buildSearchIndex, extractSkus, generateQueryVariants } from '../src/core/tokenizer.js';
+import { safeUrl } from '../src/ui/dom.js';
 
 export function runAllTests() {
   const results = [];
@@ -322,16 +323,18 @@ export function runAllTests() {
       'Custom leaf category pattern "davanas*" must catch item'
     );
 
-    // v1.1 -> v1.2 migration merges new stopwords/brands without dropping user custom words
+    // v1.1 -> v1.3 migration removes overbroad stikl*, adds precise screen glass & Baltic brands, preserves custom words
     const migrated = mergeSettings({
       rulesVersion: 1,
-      accessoryStopwords: ['customword', 'vacin*'],
-      accessoryBrands: ['custombrand'],
+      accessoryStopwords: ['customword', 'vacin*', 'stikl*'],
+      accessoryBrands: ['custombrand', 'roar'],
     });
-    assert(migrated.accessoryStopwords.includes('stikl*'), 'v1.2 migration must add stikl*');
-    assert(migrated.accessoryStopwords.includes('customword'), 'v1.2 migration must preserve existing words');
-    assert(migrated.accessoryBrands.includes('etteri') && migrated.accessoryBrands.includes('screenor'), 'v1.2 migration must add etteri & screenor');
-    assert(migrated.accessoryPrepositions.includes('priekš') && migrated.accessoryCategories.includes('vacin*'), 'v1.2 migration populates prepositions & categories');
+    assert(!migrated.accessoryStopwords.includes('stikl*'), 'v1.3 migration must remove bare stikl*');
+    assert(migrated.accessoryStopwords.includes('ruditais stikls'), 'v1.3 migration must add ruditais stikls');
+    assert(migrated.accessoryStopwords.includes('customword'), 'v1.3 migration must preserve existing custom words');
+    assert(migrated.accessoryBrands.includes('etteri') && migrated.accessoryBrands.includes('screenor'), 'v1.3 migration must add etteri & screenor');
+    assert(!migrated.accessoryBrands.includes('roar'), 'v1.3 migration must remove roar false-positive brand');
+    assert(migrated.accessoryPrepositions.includes('priekš') && migrated.accessoryCategories.includes('vacin*'), 'v1.3 migration populates prepositions & categories');
 
     // Explicit user customization (accessoryRulesCustom: true) is NEVER overwritten
     const customKept = mergeSettings({
@@ -351,6 +354,174 @@ export function runAllTests() {
       !isLikelyAccessory(makeItem('Tech-Protect Basicmag Magsafe iPhone 18 Pro matte blue'), 'tech-protect iphone 18'),
       'Explicitly searched accessory brand must NOT be hidden'
     );
+  });
+
+  test('v1.3.0 P0-1: Anchored synonyms NEVER delete adjacent query words (airpods usb-c, kingston sodimm, usb-c kabelis)', () => {
+    const airpods = makeItem('Apple AirPods Pro 3 USB-C White');
+    const otherUsbc = makeItem('Anker PowerBank USB-C 20000mAh');
+    assert(evaluateQuery(parseQuery('airpods usb-c'), airpods), 'airpods usb-c matches AirPods USB-C');
+    assert(!evaluateQuery(parseQuery('airpods usb-c'), otherUsbc), 'airpods usb-c must NOT match Anker USB-C (airpods must not be deleted!)');
+    assert(extractUpstreamQuery('airpods usb-c').includes('airpods'), `extractUpstreamQuery must keep airpods: ${extractUpstreamQuery('airpods usb-c')}`);
+    assert(extractUpstreamQuery('kingston sodimm').includes('kingston'), 'extractUpstreamQuery must keep kingston');
+    assert(extractUpstreamQuery('usb-c kabelis').includes('kabelis'), 'extractUpstreamQuery must keep kabelis');
+
+    // Explicitly searching "usb-c kabelis" must NOT hide USB-C cables when hideAccessories is ON
+    assert(
+      !isLikelyAccessory(makeItem('Ugreen USB-C kabelis 2m 100W'), 'usb-c kabelis'),
+      'Explicit "usb-c kabelis" search must NOT hide USB-C cables'
+    );
+  });
+
+  test('v1.3.0 P0-2/3/4: Zero false positives on glass kettles, AirPods Pro 3 (» & Piederumi), selective exemptions', () => {
+    assert(
+      !isLikelyAccessory(makeItem('LAMART LT 7058 stikla elektriskā tējkanna 1.7 L'), 'tējkanna'),
+      'Glass kettle must NOT be hidden when searching tējkanna'
+    );
+    assert(
+      !isLikelyAccessory(makeItem('Apple AirPods Pro 3 with MagSafe Charging Case (USB-C) White MFHP4', { category: 'Piederumi « Telefoni, planšetdatori' }), 'airpods pro'),
+      'Genuine AirPods Pro 3 with MagSafe Charging Case must NOT be hidden by Piederumi leaf'
+    );
+    assert(
+      !isLikelyAccessory(makeItem('Apple AirPods Pro 3 (MFHP 4 ZM/A)', { category: 'Mobilie telefoni » Mobilo telefonu aksesuāri » Apple iPhone » Austiņas' }), 'airpods pro'),
+      'Forward » breadcrumb must extract leaf Austiņas, not ancestor aksesuāri'
+    );
+    assert(
+      isLikelyAccessory(makeItem('AirPods Pro 2 Silicone Cover Charging Case'), 'airpods pro'),
+      'Selective exemption must STILL catch Silicone Cover even when Charging Case is mentioned'
+    );
+    assert(
+      !isLikelyAccessory(makeItem('Apple iPhone 16 Pro (256 GB) - Built for Apple Intelligence'), 'apple iphone 16'),
+      'Built for Apple Intelligence must NOT trigger compatibility preposition'
+    );
+    assert(
+      !isLikelyAccessory(makeItem('Canon EOS 5D Mark IV Body'), 'canon eos'),
+      'Canon EOS 5D must NOT be hidden as glass'
+    );
+    assert(
+      isLikelyAccessory(makeItem('Silikona futrālis iPhone 17'), 'iphone 17'),
+      'Fixed futral* must catch Latvian futrālis'
+    );
+    assert(
+      !isLikelyAccessory(makeItem('Стеклянный чайник Bosch TWK 1.5 л'), 'чайник'),
+      'Russian glass kettle must NOT be hidden after replacing broad стекл*'
+    );
+    assert(
+      isLikelyAccessory(makeItem('Защитное стекло 9H iPhone 17'), 'iphone 17'),
+      'Russian protective glass phrase_regex must STILL catch защитное стекло'
+    );
+    assert(
+      isLikelyAccessory(makeItem('Ekrāna stikliņš Samsung S25'), 'samsung s25'),
+      'Multi-word wildcard ekrana stikl* must catch ekrāna stikliņš'
+    );
+    const v3Mig = mergeSettings({
+      rulesVersion: 2,
+      accessoryRulesCustom: false,
+      accessoryStopwords: ['aizsarg*', 'stikl*', 'стекл*', 'futlar*'],
+      accessoryCategories: ['aksesuar*', 'futlar*'],
+      pinnedItems: [{ id: 'p1', title: 'Kettle', price: 5.77, deliveryCost: 3.5, serviceFee: 2.99 }],
+    });
+    assert(!v3Mig.accessoryStopwords.includes('stikl*') && !v3Mig.accessoryStopwords.includes('стекл*'), 'v3 migration removes broad stikl* and стекл*');
+    assert(v3Mig.accessoryCategories.includes('futral*') && !v3Mig.accessoryCategories.includes('futlar*'), 'v3 migration fixes futlar* -> futral* in categories');
+    assert(v3Mig.pinnedItems[0]?.serviceFee === 2.99, `pinnedItems must preserve serviceFee, got ${v3Mig.pinnedItems[0]?.serviceFee}`);
+  });
+
+  test('v1.3.0 P0-5: Modern 1-digit Apple SKUs extracted & Kingston DDR5 SKUs not evicted by 288-PIN/PC5-44800', () => {
+    assert(extractSkus('Apple iPhone 17e 256GB MHRX4HX/A').includes('MHRX4HX/A'), '1-digit Apple iPhone 17 SKU');
+    assert(extractSkus('Apple iPhone 18 Pro MJRR4HX/A-APPLE').includes('MJRR4HX/A'), 'Apple SKU with -APPLE suffix');
+    assert(extractSkus('Apple AirPods Pro 3 MFHP4ZM/A').includes('MFHP4ZM/A'), 'Apple AirPods SKU');
+    const ramSkus = extractSkus('Kingston ValueRAM DDR5 16GB DIMM 288-PIN 5600 MT/s PC5-44800 CL46 | KVR56U46BS8-16');
+    assert(ramSkus.includes('KVR56U46BS8-16'), `Real Kingston SKU must not be evicted: ${JSON.stringify(ramSkus)}`);
+    assert(!ramSkus.includes('288-PIN') && !ramSkus.includes('PC5-44800'), `Spec codes must not be extracted as SKUs: ${JSON.stringify(ramSkus)}`);
+  });
+
+  test('v1.3.0 C5: Russian inches/liters, NOT, rating:>4, 5070ti, 18/256gb, nested ReDoS, bimodal histogram', () => {
+    const mon = makeItem('LG 27" 4K Monitor');
+    assert(evaluateQuery(parseQuery('27 дюймов'), mon), 'Russian "27 дюймов" must match 27"');
+    const kettle = makeItem('Stikla tējkanna 1,5 L');
+    assert(evaluateQuery(parseQuery('1.5 л'), kettle), 'Russian "1.5 л" must match 1,5 L');
+    const gpu = makeItem('ASUS GeForce RTX 5070 Ti 16GB');
+    const gpuPlain = makeItem('PNY GeForce RTX 5070 12GB', { rating: 4.5 });
+    assert(evaluateQuery(parseQuery('rtx 5070ti'), gpu), '5070ti must match RTX 5070 Ti');
+    assert(evaluateQuery(parseQuery('rtx 5070 NOT ti'), gpuPlain), 'NOT ti allows plain 5070');
+    assert(!evaluateQuery(parseQuery('rtx 5070 NOT ti'), gpu), 'NOT ti excludes 5070 Ti');
+    assert(evaluateQuery(parseQuery('rating:>4'), gpuPlain), 'rating:>4 must work');
+    const ip18 = makeItem('Apple iPhone 18 Pro 256GB');
+    assert(!evaluateQuery(parseQuery('18/256gb'), ip18), '18/256gb must NOT falsely match iPhone 18 Pro 256GB');
+
+    // Nested-group ReDoS must be rejected
+    assert(!isSafeRegexPattern('((a+))+$'), 'Nested-group ReDoS ((a+))+ must be rejected');
+    assert(!isSafeRegexPattern('(?:(a+))+'), 'Non-capturing nested ReDoS must be rejected');
+    assert(!isSafeRegexPattern('((a|a)){25}'), 'Nested alternation ReDoS must be rejected');
+    assert(!isSafeRegexPattern('.*.*.*.*.*x'), 'Excessive wildcard ReDoS must be rejected');
+
+    // Bimodal histogram with >50% cheap cases still suggests cut!
+    const bimodal = [
+      ...Array.from({ length: 12 }, (_, i) => makeItem(`Case ${i}`, { id: `c${i}`, price: 5 + i })),
+      ...Array.from({ length: 8 }, (_, i) => makeItem(`Phone ${i}`, { id: `p${i}`, price: 900 + i * 30 })),
+    ];
+    const bHist = buildPriceHistogram(bimodal, false);
+    assert(bHist.suggestedMin != null && bHist.suggestedMin > 20 && bHist.suggestedMin < 900, `Bimodal suggestedMin failed: ${bHist.suggestedMin}`);
+
+    // Small-n outlier clipping (n <= 20)
+    const smallOutlier = [
+      ...Array.from({ length: 15 }, (_, i) => makeItem(`RAM ${i}`, { id: `r${i}`, price: 100 + i * 2 })),
+      makeItem('Crazy Outlier', { id: 'o1', price: 10000 }),
+    ];
+    const sHist = buildPriceHistogram(smallOutlier, false);
+    assert(sHist.buckets.filter((b) => b.count > 0).length >= 3, 'Small-n outlier must not collapse all normal items into 1 bucket');
+  });
+
+  test('v1.3.0 Live DOM & Security: Apkalpošanas maksa, /veikals.php exclusion, /kontakti-rozete allowed, __cf_chl_* strip, safeUrl \\t bypass', () => {
+    // Salidzini Apkalpošanas maksa + /kontakti-rozete slug + search-highlight <b>lietotne</b>
+    const salHtml = `<!doctype html><html><body><main>
+      <div class="search-stats"><div><span><b>1</b> prece</span></div></div>
+      <article>
+        <a class="shop" href="/veikals/neoshop.lv"><strong>neoshop.lv</strong><span class="rating-4">500</span></a>
+        <a class="product" href="/click.php?itemid=555">
+          <img class="main" src="https://static.salidzini.lv/img/x.webp">
+          <h2><b>Lietotne</b> viedā stikla tējkanna</h2>
+          <span>Tējkannas</span>
+          <data>5,77 € <span title="Apkalpošanas maksa"><i></i>2,99 €</span></data>
+          <div class="delivery"><i class="fa-solid fa-truck" title="Piegāde: 3.50€, bezmaksas virs 50€"></i>3d 3,50€</div>
+        </a>
+      </article>
+    </main></body></html>`;
+    const sDoc = new DOMParser().parseFromString(salHtml, 'text/html');
+    assert(salidziniAdapter.detectPageType(sDoc, new URL('https://www.salidzini.lv/kontakti-rozete')) === 'results', '/kontakti-rozete search slug must NOT be disabled');
+    const sParsed = salidziniAdapter.parseDocument(sDoc, 'https://www.salidzini.lv/stikla-tejkanna');
+    const sit = sParsed.items[0];
+    assert(sit.serviceFee === 2.99, `Expected serviceFee=2.99, got ${sit.serviceFee}`);
+    assert(sit.deliveryCost === 3.5, `Expected shipping 3.50 before bezmaksas clause, got ${sit.deliveryCost}`);
+    assert(sit.isUsed === false, 'Search highlight <b>Lietotne</b> must NOT mark item as used');
+
+    // Pipeline with includeDelivery adds serviceFee + deliveryCost + live accessoryCount when OFF
+    const pipeRes = applyPipeline([sit, makeItem('Etteri rūdītais stikls 9D iPhone 18', { id: 'acc1', price: 9.9 })], {
+      baseQuery: 'iphone 18',
+      hideAccessories: false,
+      includeDeliveryInPrice: true,
+      blacklistedShops: [],
+    });
+    assert(pipeRes.stats.accessoryCount === 1, `Live accessoryCount when OFF must be 1, got ${pipeRes.stats.accessoryCount}`);
+    const pricedSit = pipeRes.items.find((x) => x.id === sit.id);
+    assert(Math.abs(pricedSit._effPrice - (5.77 + 3.5 + 2.99)) < 0.01, `Effective price should include serviceFee: ${pricedSit._effPrice}`);
+
+    // KurPirkt /veikals.php must NOT be hijacked + Noliktavā: 0 with newline + __cf_chl_* stripped
+    const kpShopDoc = new DOMParser().parseFromString('<html><body><div class="main_container"><div class="precebloks"></div></div></body></html>', 'text/html');
+    assert(kurpirktAdapter.detectPageType(kpShopDoc, new URL('https://www.kurpirkt.lv/veikals.php?shop=Dateks.lv')) === 'other', '/veikals.php must NOT be hijacked');
+
+    const cleanedUrl = kurpirktAdapter.buildPageUrl(2, new URL('https://www.kurpirkt.lv/cena.php?q=iphone+18&__cf_chl_rt_tk=abc123&__cf_chl_tk=xyz'));
+    assert(!cleanedUrl.includes('__cf_chl_'), `Cloudflare tokens must be stripped: ${cleanedUrl}`);
+
+    // safeUrl blocks /\t/evil.com bypass
+    assert(safeUrl('/\t/evil.com') === '', 'safeUrl must block /\\t/evil.com');
+    assert(safeUrl('/\n/evil.com') === '', 'safeUrl must block /\\n/evil.com');
+
+    // classifyResponseError distinguishes 403 challenge vs plain 429 rate-limit
+    const plainDoc = new DOMParser().parseFromString('<html><body>Too Many Requests</body></html>', 'text/html');
+    const c429 = classifyResponseError({ status: 429, headers: { get: () => '' } }, plainDoc);
+    assert(c429.isRateLimit === true && c429.isChallenge === false, 'Plain 429 must be rate-limit, not challenge iframe');
+    const c403 = classifyResponseError({ status: 403, headers: { get: () => 'challenge' } }, plainDoc);
+    assert(c403.isChallenge === true, '403 with cf-mitigated must be challenge');
   });
 
   test('Smart query variants generation', () => {

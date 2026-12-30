@@ -10,21 +10,38 @@ import {
   ACCESSORY_STOPWORDS,
 } from './constants.js';
 import { evaluateQuery, extractUpstreamQuery, parseQuery } from './queryParser.js';
-import { buildSearchIndex, normalizeForPhrase, stripDiacritics } from './tokenizer.js';
+import { buildSearchIndex, stripDiacritics } from './tokenizer.js';
 
 function compilePatterns(list) {
   return (list || [])
     .map((raw) => stripDiacritics(String(raw || '').trim()))
     .filter(Boolean)
     .map((p) => {
+      if (p.includes(' ') || p.includes('-')) {
+        const norm = p.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+        if (norm.includes('*')) {
+          const body = norm
+            .split(' ')
+            .filter(Boolean)
+            .map((part) => {
+              if (part.endsWith('*') && part.length > 2) {
+                return `${part.slice(0, -1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[a-zа-я0-9]*`;
+              }
+              return part.replace(/\*/g, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            })
+            .filter(Boolean)
+            .join('\\s+');
+          if (!body) return null;
+          return { kind: 'phrase_regex', value: norm, regex: new RegExp(` ${body}(?= )`) };
+        }
+        return { kind: 'phrase', value: norm, raw: p };
+      }
       if (p.endsWith('*') && p.length > 2) {
         return { kind: 'prefix', value: p.slice(0, -1) };
       }
-      if (p.includes(' ') || p.includes('-')) {
-        return { kind: 'phrase', value: p.replace(/-/g, ' ').replace(/\s+/g, ' ').trim(), raw: p };
-      }
       return { kind: 'token', value: p };
-    });
+    })
+    .filter(Boolean);
 }
 
 const DEFAULT_STOPWORD_PATTERNS = compilePatterns(ACCESSORY_STOPWORDS);
@@ -67,24 +84,54 @@ function getMemoizedPatterns(list, kind) {
   return cachedStopPatterns;
 }
 
-// Generic words that frequently follow "for" in legitimate product names ("Need for Speed", "Built for Gaming", "MX Master for Mac")
+// Generic words & brand names that frequently follow "for" in legitimate product names
+// ("Need for Speed", "Built for Gaming", "Built for Apple Intelligence", "MX Master for Mac")
 const GENERIC_PREPOSITION_TARGETS = new Set([
   'gaming', 'speed', 'pro', 'home', 'office', 'business', 'work', 'study',
   'amd', 'intel', 'mac', 'macos', 'windows', 'linux', 'android', 'ios',
   'ps4', 'ps5', 'xbox', 'pc', 'switch', 'kids', 'men', 'women', 'travel',
+  'apple', 'samsung', 'asus', 'lenovo', 'xiaomi', 'sony', 'lg', 'hp',
+  'dell', 'msi', 'acer', 'google', 'huawei', 'canon', 'nikon',
 ]);
 
-// Context exemptions where an accessory-looking word belongs to a real main product
+// Context exemptions where an accessory-looking phrase belongs to a genuine main product.
+// Stripped individually from a working copy of the title (longest-first) rather than disabling all stopwords,
+// so "AirPods Pro 2 Silicone Cover Charging Case" is STILL caught by "cover"!
 const ACCESSORY_EXEMPTION_PHRASES = [
-  'charging case',
   'magsafe charging case',
-  'gorilla glass',
+  'ar silikona siksn*',
+  'udens aizsargat*',
+  'uzlades futral*',
+  'uzlades macin*',
   'sapphire glass',
   'ceramic shield',
+  'charging case',
+  'gorilla glass',
+  'gorilla stikl*',
+  'safira stikl*',
+  'bez ladetaja',
+  'ar ladetaju',
   'dual band',
-  'tri band',
   'quad band',
+  'tri band',
 ];
+
+const ACCESSORY_EXEMPTION_REGEXES = ACCESSORY_EXEMPTION_PHRASES.map((phrase) => {
+  const body = phrase
+    .split(/\s+/)
+    .map((part) => {
+      if (part.endsWith('*')) {
+        return `${part.slice(0, -1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[a-zа-я0-9]*`;
+      }
+      return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    })
+    .join('\\s+');
+  return new RegExp(` ${body}(?= )`, 'g');
+});
+
+// Generic umbrella category patterns ignored when an item has a genuine main-product exemption
+// (protects AirPods with MagSafe Charging Case miscategorized under "Piederumi" / "Aksesuāri")
+const GENERIC_UMBRELLA_CATEGORIES = new Set(['piederum', 'aksesuar', 'accessories']);
 
 function extractPositiveQueryTokens(rawQueryContext) {
   const positiveText = extractUpstreamQuery(rawQueryContext || '');
@@ -95,6 +142,9 @@ function extractPositiveQueryTokens(rawQueryContext) {
 
 function isPatternExemptedByQuery(pat, qTokens, qNormPadded) {
   if (!qTokens || qTokens.size === 0) return false;
+  if (pat.kind === 'phrase_regex') {
+    return pat.regex.test(qNormPadded);
+  }
   if (pat.kind === 'phrase') {
     return qNormPadded.includes(` ${pat.value} `);
   }
@@ -110,7 +160,9 @@ function isPatternExemptedByQuery(pat, qTokens, qNormPadded) {
 function matchPatternsInIndex(patterns, tokens, phrasePadded, qTokens, qNormPadded) {
   for (const pat of patterns) {
     if (isPatternExemptedByQuery(pat, qTokens, qNormPadded)) continue;
-    if (pat.kind === 'phrase') {
+    if (pat.kind === 'phrase_regex') {
+      if (pat.regex.test(phrasePadded)) return true;
+    } else if (pat.kind === 'phrase') {
       if (phrasePadded.includes(` ${pat.value} `)) return true;
     } else if (pat.kind === 'prefix') {
       for (const t of tokens) {
@@ -126,16 +178,17 @@ function matchPatternsInIndex(patterns, tokens, phrasePadded, qTokens, qNormPadd
 /**
  * Extract only the most specific (leaf) segment of a category breadcrumb:
  * - Salidzini.lv: reversed `«` ("Vāciņi « Aksesuāri « Telefoni") -> FIRST segment
- * - KurPirkt.lv: forward `>` ("Telefoni un aksesuāri > Viedtālruņi > Apple") -> LAST segment
+ * - Forward `»` / `>` ("Telefoni un aksesuāri » Viedtālruņi > Apple") -> LAST segment
  * - Single-segment root ("Mobilie telefoni un aksesuāri") -> ignored (contains "un aksesuāri")
  */
 function getCategoryLeaf(category) {
   if (!category) return '';
   if (category.includes('«')) {
-    return category.split('«')[0].trim();
+    const parts = category.split('«').map((s) => s.trim()).filter(Boolean);
+    return parts[0] || '';
   }
-  if (category.includes('>')) {
-    const parts = category.split('>').map((s) => s.trim()).filter(Boolean);
+  if (category.includes('»') || category.includes('>')) {
+    const parts = category.split(/[»>]/).map((s) => s.trim()).filter(Boolean);
     return parts[parts.length - 1] || '';
   }
   // Ignore combined parent labels like "Mobilie telefoni un aksesuāri" when no sub-category is present
@@ -189,7 +242,8 @@ export function indexItem(item) {
       ? new Set(leaf.replace(/[^a-zа-я0-9]+/g, ' ').trim().split(/\s+/).filter(Boolean))
       : null;
     const shop = (item.shop || '').toLowerCase().trim();
-    const titleKey = item._index.phraseText.replace(/[^a-z0-9а-я]+/g, '');
+    // Preserve decimal dots in dedup key so "1.5m" != "15m"
+    const titleKey = item._index.phraseText.replace(/[^a-z0-9а-я.]+/g, '');
     const priceKey = item.price != null ? Math.round(item.price * 100) : 'na';
     item._dedupKey = `${shop}|${titleKey}|${priceKey}|${item.isUsed ? 1 : 0}`;
   }
@@ -198,26 +252,62 @@ export function indexItem(item) {
 
 export function getEffectivePrice(item, includeDelivery) {
   if (item.price == null || !Number.isFinite(item.price)) return null;
-  if (includeDelivery && item.deliveryCost != null && Number.isFinite(item.deliveryCost)) {
-    return Math.round((item.price + item.deliveryCost) * 100) / 100;
+  if (!includeDelivery) return item.price;
+  let total = item.price;
+  if (item.deliveryCost != null && Number.isFinite(item.deliveryCost) && item.deliveryCost > 0) {
+    total += item.deliveryCost;
   }
-  return item.price;
+  if (item.serviceFee != null && Number.isFinite(item.serviceFee) && item.serviceFee > 0) {
+    total += item.serviceFee;
+  }
+  return Math.round(total * 100) / 100;
 }
 
 function buildAccessoryContext(queryContext, options = null) {
   const { norm, tokens } = extractPositiveQueryTokens(queryContext);
+  const qNormPadded = ` ${norm} `;
+  const stopPatterns = options?._stopPatterns || getMemoizedPatterns(options?.accessoryStopwords, 'stop');
+  const brandPatterns = options?._brandPatterns || getMemoizedPatterns(options?.accessoryBrands, 'brand');
+  const categoryPatterns = options?._categoryPatterns || getMemoizedPatterns(options?.accessoryCategories, 'category');
+  // If user explicitly searched for an accessory stopword or accessory brand (e.g. "iphone 17 vāciņš", "usb-c kabelis"),
+  // bypass Steps 2-4 so accessory brands, prepositions, and categories don't hide what they asked for!
+  const queryTargetsAccessory =
+    stopPatterns.some((pat) => isPatternExemptedByQuery(pat, tokens, qNormPadded)) ||
+    brandPatterns.some((pat) => isPatternExemptedByQuery(pat, tokens, qNormPadded));
   return {
     qTokens: tokens,
-    qNormPadded: ` ${norm} `,
-    stopPatterns: options?._stopPatterns || getMemoizedPatterns(options?.accessoryStopwords, 'stop'),
-    brandPatterns: options?._brandPatterns || getMemoizedPatterns(options?.accessoryBrands, 'brand'),
-    categoryPatterns: options?._categoryPatterns || getMemoizedPatterns(options?.accessoryCategories, 'category'),
+    qNormPadded,
+    stopPatterns,
+    brandPatterns,
+    categoryPatterns,
+    queryTargetsAccessory,
     checkPrepositions: options?.accessoryCheckPrepositions !== false,
     checkCategory: options?.accessoryCheckCategory !== false,
     compatRegex:
-      options?.accessoryCheckPrepositions === false
+      options?.accessoryCheckPrepositions === false || queryTargetsAccessory
         ? null
         : buildCompatibilityRegex(tokens, options?.accessoryPrepositions),
+  };
+}
+
+function stripExemptedPhrases(phrasePadded) {
+  let work = phrasePadded;
+  let matched = false;
+  for (const re of ACCESSORY_EXEMPTION_REGEXES) {
+    re.lastIndex = 0;
+    if (re.test(work)) {
+      matched = true;
+      re.lastIndex = 0;
+      work = work.replace(re, '');
+    }
+    re.lastIndex = 0;
+  }
+  if (!matched) return { matched: false, phrasePadded, tokens: null };
+  const cleaned = work.replace(/\s+/g, ' ').trim();
+  return {
+    matched: true,
+    phrasePadded: cleaned ? ` ${cleaned} ` : ' ',
+    tokens: new Set(cleaned ? cleaned.split(' ') : []),
   };
 }
 
@@ -227,12 +317,21 @@ export function isLikelyAccessory(item, queryContext = '', options = null) {
   const { tokens } = indexed._index;
   const phrasePadded = indexed._phrasePadded;
 
-  // Context exemption for genuine main products mentioning "charging case" / "gorilla glass" / "dual band"
-  const hasRealProductExemption = ACCESSORY_EXEMPTION_PHRASES.some((ex) => phrasePadded.includes(` ${ex} `));
+  // Strip ONLY exempted genuine-product phrases (e.g. "magsafe charging case", "uzlades macin*", "gorilla glass")
+  // from a working copy before checking stopwords, so remaining stopwords like "cover" STILL trigger!
+  const exemption = stripExemptedPhrases(phrasePadded);
+  const stopTokens = exemption.matched ? exemption.tokens : tokens;
+  const stopPhrase = exemption.matched ? exemption.phrasePadded : phrasePadded;
 
   // 1. Multilingual stop-words & prefixes (customizable)
-  if (!hasRealProductExemption && matchPatternsInIndex(ctx.stopPatterns, tokens, phrasePadded, ctx.qTokens, ctx.qNormPadded)) {
+  if (matchPatternsInIndex(ctx.stopPatterns, stopTokens, stopPhrase, ctx.qTokens, ctx.qNormPadded)) {
     return true;
+  }
+
+  // If user's positive query explicitly asks for an accessory (e.g. "iphone 17 vāciņš", "usb-c kabelis"),
+  // skip Steps 2-4 so brands/prepositions/category leaves don't hide requested accessories
+  if (ctx.queryTargetsAccessory) {
+    return false;
   }
 
   // 2. Pure accessory-only brands (customizable)
@@ -246,8 +345,12 @@ export function isLikelyAccessory(item, queryContext = '', options = null) {
   }
 
   // 4. Most-specific category leaf check (customizable)
+  // Protect genuine AirPods/earbuds/phones matching an exemption from generic "Piederumi"/"Aksesuāri" category leaf
   if (ctx.checkCategory && indexed._catLeafTokens) {
-    if (matchPatternsInIndex(ctx.categoryPatterns, indexed._catLeafTokens, indexed._catLeafPadded, ctx.qTokens, ctx.qNormPadded)) {
+    const catPatterns = exemption.matched
+      ? ctx.categoryPatterns.filter((pat) => !GENERIC_UMBRELLA_CATEGORIES.has(pat.value))
+      : ctx.categoryPatterns;
+    if (matchPatternsInIndex(catPatterns, indexed._catLeafTokens, indexed._catLeafPadded, ctx.qTokens, ctx.qNormPadded)) {
       return true;
     }
   }
@@ -295,22 +398,21 @@ export function applyPipeline(rawItems, state) {
   const hiddenSet = new Set(sessionHiddenShops.map((s) => s.toLowerCase()));
   const onlySet = new Set(sessionOnlyShops.map((s) => s.toLowerCase()));
 
-  // Compile accessory rules & compatibility RegExp ONCE per pipeline pass
-  const accessoryCtx = hideAccessories
-    ? {
-        _compiledCtx: buildAccessoryContext(`${baseQuery} ${localQuery}`, {
-          accessoryStopwords,
-          accessoryBrands,
-          accessoryPrepositions,
-          accessoryCategories,
-          accessoryCheckPrepositions,
-          accessoryCheckCategory,
-        }),
-      }
-    : null;
+  // Always compile accessory rules ONCE per pipeline pass so live accessoryCount is available even when OFF
+  const accessoryCtx = {
+    _compiledCtx: buildAccessoryContext(`${baseQuery} ${localQuery}`, {
+      accessoryStopwords,
+      accessoryBrands,
+      accessoryPrepositions,
+      accessoryCategories,
+      accessoryCheckPrepositions,
+      accessoryCheckCategory,
+    }),
+  };
 
   let sponsoredCount = 0;
   let accessoryCount = 0;
+  let accessoryHiddenCount = 0;
   let usedCount = 0;
   let stockFilteredCount = 0;
   let ratingFilteredCount = 0;
@@ -341,10 +443,18 @@ export function applyPipeline(rawItems, state) {
       usedCount++;
       continue;
     }
-    if (hideAccessories && isLikelyAccessory(item, '', accessoryCtx)) {
-      accessoryCount++;
-      continue;
+
+    // Always count likely accessories across non-sponsored/non-used items even when hideAccessories === false
+    const isNonSponsoredNonUsed = !item.isSponsored && !item.isUsed;
+    const isAcc = (isNonSponsoredNonUsed || hideAccessories) && isLikelyAccessory(item, '', accessoryCtx);
+    if (isAcc) {
+      if (isNonSponsoredNonUsed) accessoryCount++;
+      if (hideAccessories) {
+        accessoryHiddenCount++;
+        continue;
+      }
     }
+
     if (onlyInStock && !item.inStock) {
       stockFilteredCount++;
       continue;
@@ -362,17 +472,22 @@ export function applyPipeline(rawItems, state) {
   }
 
   // Step 2: Deduplicate exact same shop + full normalized title + price + used status
+  // Prefer organic items over sponsored ads when deduplicating with hideSponsored === false
   let dedupedItems = preShopItems;
   let duplicatesRemoved = 0;
   if (deduplicate) {
-    const seen = new Set();
+    const seenIdx = new Map();
     const result = [];
     for (const item of preShopItems) {
-      if (seen.has(item._dedupKey)) {
+      const existingIdx = seenIdx.get(item._dedupKey);
+      if (existingIdx !== undefined) {
+        if (result[existingIdx].isSponsored && !item.isSponsored) {
+          result[existingIdx] = item;
+        }
         duplicatesRemoved++;
         continue;
       }
-      seen.add(item._dedupKey);
+      seenIdx.set(item._dedupKey, result.length);
       result.push(item);
     }
     dedupedItems = result;
@@ -462,9 +577,9 @@ export function applyPipeline(rawItems, state) {
   }
 
   // Step 7: Score & sort
-  const queryForScore = parsedLocal.ast ? parsedLocal : parsedBase;
+  const scoreLeaves = buildScoreLeaves(parsedLocal, parsedBase);
   for (const item of pricedItems) {
-    item._score = computeRelevanceScore(item, queryForScore);
+    item._score = computeRelevanceScore(item, scoreLeaves);
     item._effPrice = getEffectivePrice(item, includeDeliveryInPrice);
   }
 
@@ -512,6 +627,7 @@ export function applyPipeline(rawItems, state) {
       totalVisible: finalItems.length,
       sponsoredCount,
       accessoryCount,
+      accessoryHiddenCount,
       usedCount,
       stockFilteredCount,
       ratingFilteredCount,
@@ -529,31 +645,124 @@ export function applyPipeline(rawItems, state) {
   };
 }
 
-function computeRelevanceScore(item, parsed) {
-  let score = 0;
-  if (parsed && parsed.tokens) {
-    const idx = item._index;
-    let skipDepth = 0;
-    let pendingNot = false;
-    for (const tok of parsed.tokens) {
-      if (tok.type === 'NOT_GROUP') { pendingNot = true; continue; }
-      if (tok.type === 'LPAREN') { if (pendingNot || skipDepth > 0) { pendingNot = false; skipDepth++; } continue; }
-      pendingNot = false;
-      if (tok.type === 'RPAREN') { if (skipDepth > 0) skipDepth--; continue; }
-      if (skipDepth > 0 || tok.negated) continue;
+function collectPositiveScoreLeaves(node, out) {
+  if (!node) return;
+  switch (node.type) {
+    case 'AND':
+    case 'OR':
+      for (const c of node.children) collectPositiveScoreLeaves(c, out);
+      break;
+    case 'NOT':
+      break;
+    case 'WORD':
+    case 'UNIT_WORD':
+    case 'SLASH_SPEC':
+    case 'PHRASE':
+    case 'REGEX':
+      out.push(node);
+      break;
+    default:
+      break;
+  }
+}
 
-      if (tok.type === 'UNIT_WORD' && idx.tokens.has(tok.value)) {
-        score += 18;
-      } else if (tok.type === 'WORD') {
-        const clean = stripDiacritics(tok.value).replace(/[^a-zа-я0-9.]+/g, '');
-        if (idx.tokens.has(clean)) score += 12;
-        else if (clean.length >= 3 && idx.phraseText.includes(clean)) score += 6;
-      } else if (tok.type === 'PHRASE') {
-        const norm = normalizeForPhrase(tok.value);
-        if (norm && item._phrasePadded.includes(` ${norm} `)) score += 25;
-      }
+function leafDedupKey(leaf) {
+  if (leaf.type === 'SLASH_SPEC') return `SLASH:${leaf.slashToken}`;
+  if (leaf.type === 'REGEX') return `REGEX:${leaf.regex.source}/${leaf.regex.flags}`;
+  return `${leaf.type}:${leaf.value}`;
+}
+
+function buildScoreLeaves(parsedLocal, parsedBase) {
+  const localLeaves = [];
+  if (parsedLocal && parsedLocal.ast) {
+    collectPositiveScoreLeaves(parsedLocal.ast, localLeaves);
+  }
+  const baseLeaves = [];
+  if (parsedBase && parsedBase.ast) {
+    collectPositiveScoreLeaves(parsedBase.ast, baseLeaves);
+  }
+  // Fall back to parsedBase when parsedLocal has no positive text terms (e.g. "price:>500" or "-17e")
+  if (localLeaves.length === 0) {
+    return baseLeaves.map((leaf) => ({ leaf, weight: 1 }));
+  }
+  const seen = new Set();
+  const combined = [];
+  for (const leaf of localLeaves) {
+    const key = leafDedupKey(leaf);
+    if (!seen.has(key)) {
+      seen.add(key);
+      combined.push({ leaf, weight: 1 });
     }
   }
+  for (const leaf of baseLeaves) {
+    const key = leafDedupKey(leaf);
+    if (!seen.has(key)) {
+      seen.add(key);
+      combined.push({ leaf, weight: 0.8 });
+    }
+  }
+  return combined;
+}
+
+function computeRelevanceScore(item, scoreLeaves) {
+  let score = 0;
+  if (Array.isArray(scoreLeaves) && scoreLeaves.length > 0) {
+    const idx = item._index;
+    const phrasePadded = item._phrasePadded;
+    for (const { leaf, weight } of scoreLeaves) {
+      let pts = 0;
+      if (leaf.type === 'UNIT_WORD') {
+        if (
+          idx.tokens.has(leaf.value) ||
+          (leaf.fallbackPair &&
+            idx.tokens.has(leaf.fallbackPair[0]) &&
+            idx.tokens.has(leaf.fallbackPair[1]))
+        ) {
+          pts = 35;
+        }
+      } else if (leaf.type === 'SLASH_SPEC') {
+        if (
+          idx.tokens.has(leaf.slashToken) ||
+          (idx.tokens.has(leaf.firstCap) && idx.tokens.has(leaf.secondCap))
+        ) {
+          pts = 40;
+        }
+      } else if (leaf.type === 'WORD') {
+        const exactMatch =
+          idx.tokens.has(leaf.value) ||
+          (leaf.compact && idx.tokens.has(leaf.compact)) ||
+          (leaf.parts && leaf.parts.length > 1 && leaf.parts.every((p) => idx.tokens.has(p)));
+        if (exactMatch) {
+          pts = 30;
+          // Tiebreaker for standalone token vs split compound (e.g. "17" vs "17e")
+          if (leaf.value && phrasePadded.includes(` ${leaf.value} `)) {
+            pts += 8;
+          }
+        } else if (leaf.compact && leaf.compact.length >= 3 && !/^\d+(?:\.\d+)?$/.test(leaf.compact)) {
+          let prefixHit = false;
+          for (const t of idx.tokens) {
+            if (t.startsWith(leaf.compact)) {
+              prefixHit = true;
+              break;
+            }
+          }
+          if (prefixHit || (leaf.compact.length >= 4 && /\d/.test(leaf.compact) && idx.phraseText.includes(leaf.compact))) {
+            pts = 12;
+          }
+        }
+      } else if (leaf.type === 'PHRASE') {
+        if (leaf.value && phrasePadded.includes(` ${leaf.value} `)) {
+          pts = 50;
+        }
+      } else if (leaf.type === 'REGEX') {
+        if (leaf.regex.test(`${item.title} ${item.category || ''} ${item.shop || ''}`)) {
+          pts = 30;
+        }
+      }
+      score += pts * weight;
+    }
+  }
+  // Metadata bonuses capped at <= 14 total so missing a model token (>= 24-30 pts) can NEVER be outranked
   if (item.isRecommended) score += 4;
   if (item.rating) score += item.rating;
   if (item.inStock) score += 3;
@@ -599,8 +808,8 @@ export function buildPriceHistogram(items, includeDelivery) {
   const mid = Math.floor(prices.length / 2);
   const median =
     prices.length % 2 === 1 ? prices[mid] : Math.round(((prices[mid - 1] + prices[mid]) / 2) * 100) / 100;
-  const p25 = prices[Math.floor(prices.length * 0.25)];
-  const p75 = prices[Math.floor(prices.length * 0.75)];
+  const p25 = prices[Math.floor((prices.length - 1) * 0.25)];
+  const p75 = prices[Math.floor((prices.length - 1) * 0.75)];
 
   // Handle identical prices cleanly without inverted bucket tooltips
   if (max - min < 0.01) {
@@ -618,15 +827,56 @@ export function buildPriceHistogram(items, includeDelivery) {
   }
 
   let suggestedMin = null;
-  if (prices.length >= 6 && median >= 30 && min < median * 0.25) {
-    const rawCut = Math.min(median * 0.35, p25 * 0.75);
-    suggestedMin = Math.max(10, Math.floor(rawCut / 5) * 5);
-    if (suggestedMin <= min) suggestedMin = null;
+  if (prices.length >= 6 && max >= 30) {
+    // 1. Bimodal cluster-split detector: finds largest relative price gap even when >50% of items are cheap accessories!
+    const minUpperCluster = Math.max(2, Math.min(4, Math.ceil(prices.length * 0.1)));
+    let bestScore = 0;
+    let bestIdx = -1;
+    for (let i = 1; i <= prices.length - minUpperCluster; i++) {
+      const lowEnd = prices[i - 1];
+      const highStart = prices[i];
+      if (highStart < 30 || lowEnd <= 0) continue;
+      const ratio = highStart / lowEnd;
+      const diff = highStart - lowEnd;
+      if (ratio >= 2.2 && diff >= 15) {
+        const gapScore = Math.log(ratio) * Math.log(highStart);
+        if (gapScore > bestScore) {
+          bestScore = gapScore;
+          bestIdx = i;
+        }
+      }
+    }
+    if (bestIdx !== -1) {
+      const lowEnd = prices[bestIdx - 1];
+      const highStart = prices[bestIdx];
+      const rawCut = Math.min(highStart * 0.85, Math.max(lowEnd * 1.2, Math.sqrt(lowEnd * highStart)));
+      let cut = rawCut >= 50 ? Math.floor(rawCut / 5) * 5 : Math.floor(rawCut);
+      if (cut <= lowEnd || cut >= highStart) {
+        cut = Math.floor((lowEnd + highStart) / 2);
+      }
+      if (cut > min && cut < highStart) {
+        suggestedMin = cut;
+      }
+    }
+
+    // 2. Fallback for smooth/gradual cheap tails when no sharp 2.2x gap exists
+    if (suggestedMin == null && median >= 30 && min < median * 0.25) {
+      const rawCut = Math.min(median * 0.35, p25 * 0.75);
+      const cand = Math.max(10, Math.floor(rawCut / 5) * 5);
+      if (cand > min && cand < median) suggestedMin = cand;
+    }
   }
 
   const bucketCount = 20;
-  const p95 = prices[Math.min(prices.length - 1, Math.floor(prices.length * 0.95))];
-  const chartMax = max > p95 * 2.5 && p95 > min ? p95 * 1.15 : max;
+  // Accurate upper-tail clipping even for small samples (n <= 20) so 1 extreme outlier never collapses all items into 1 bucket
+  const pHighRatio = prices.length <= 20 ? 0.9 : 0.95;
+  const pHigh = prices[Math.min(prices.length - 1, Math.floor((prices.length - 1) * pHighRatio))];
+  const iqr = Math.max(0, p75 - p25);
+  const outlierFence = iqr > 0 ? Math.max(pHigh * 2.5, p75 + iqr * 3) : pHigh * 2.5;
+  let chartMax = max;
+  if (prices.length >= 4 && pHigh > 0 && max > outlierFence) {
+    chartMax = pHigh > min ? pHigh * 1.15 : Math.max(min * 1.15, min + 1);
+  }
   const span = Math.max(chartMax - min, 0.01);
   const step = span / bucketCount;
 

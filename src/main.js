@@ -9,6 +9,17 @@ import { STYLES_CSS } from './ui/styles.inline.js';
 
 let isMounted = false;
 
+function cleanupFailedMount() {
+  isMounted = false;
+  try {
+    document.documentElement.classList.remove('lvpp-active');
+    document.getElementById('lvpp-root')?.remove();
+    document.getElementById('lvpp-host-style')?.remove();
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 function tryMount() {
   if (isMounted) return;
   // Never mount inside our own same-origin security-check iframe or third-party frames
@@ -25,28 +36,47 @@ function tryMount() {
   // If a GDPR consent dialog is currently covering the screen, wait for the user to dismiss it
   // instead of hiding the consent overlay under `body { display: none }`!
   if (hasBlockingConsentOverlay(document)) {
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      obs.disconnect();
+    };
     const obs = new MutationObserver(() => {
       if (!hasBlockingConsentOverlay(document)) {
-        obs.disconnect();
+        finish();
         tryMount();
       }
     });
+    timer = setTimeout(() => {
+      finish();
+      if (!hasBlockingConsentOverlay(document)) {
+        tryMount();
+      }
+    }, 15000);
     obs.observe(document.body || document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['style', 'class'],
+      attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'],
     });
     return;
   }
 
   isMounted = true;
-  const initialParsed = pageType === 'results' ? adapter.parseDocument(document, window.location.href) : null;
-  const app = new LvPriceProApp(adapter, pageType, initialParsed, STYLES_CSS);
-  app.mount().catch((err) => {
-    console.error('[LV Price Pro] mount failed:', err);
-    document.documentElement.classList.remove('lvpp-active');
-  });
+  try {
+    const initialParsed = pageType === 'results' ? adapter.parseDocument(document, window.location.href) : null;
+    const app = new LvPriceProApp(adapter, pageType, initialParsed, STYLES_CSS);
+    app.mount().catch((err) => {
+      console.error('[LV Price Pro] mount failed:', err);
+      cleanupFailedMount();
+    });
+  } catch (err) {
+    console.error('[LV Price Pro] init failed:', err);
+    cleanupFailedMount();
+  }
 }
 
 if (document.readyState === 'loading') {

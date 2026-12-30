@@ -20,14 +20,18 @@ import {
 
 const MAX_QUERY_LEN = 512;
 const MAX_PARSE_DEPTH = 32;
-const MAX_REGEX_LEN = 120;
+const MAX_REGEX_LEN = 100;
+const MAX_REGEX_QUANTIFIERS = 8;
+const MAX_REGEX_QUANTIFIED_WILDCARDS = 2;
+const MAX_REGEX_PAREN_DEPTH = 6;
 
 /**
  * Reject regex patterns prone to catastrophic backtracking (ReDoS):
- * - length > 120
- * - backreferences (\1..\9)
+ * - length > 100
+ * - backreferences (\1..\9, \k<...>)
  * - lookaround assertions (lookahead / lookbehind)
- * - nested quantifiers like (a+)+, (a*)*, (a|aa)+, (.*a){20}
+ * - nested quantified groups (((a+))+, (?:(a+))+, ((a|a)){25}, (a|aa)+)
+ * - excessive quantifiers or wildcard chains (a?a?a?..., .*.*.*.*)
  * - huge bounded repetitions like {100,} or {1,999}
  */
 export function isSafeRegexPattern(pattern) {
@@ -35,24 +39,136 @@ export function isSafeRegexPattern(pattern) {
     return false;
   }
   // Reject backreferences & lookarounds
-  if (/\\[1-9]/.test(pattern)) return false;
+  if (/\\(?:[1-9]|k<)/.test(pattern)) return false;
   if (/\(\?[=!<]/.test(pattern)) return false;
-  // Reject huge quantifier bounds (> 30)
-  const bounds = pattern.match(/\{(\d+)(?:,(\d*))?\}/g);
-  if (bounds) {
-    for (const b of bounds) {
-      const m = b.match(/\{(\d+)(?:,(\d*))?\}/);
-      if (Number(m[1]) > 30 || (m[2] && Number(m[2]) > 30)) return false;
+
+  const stack = [];
+  let inClass = false;
+  let totalQuantifiers = 0;
+  let quantifiedWildcards = 0;
+  let prevAtomWasWildcard = false;
+  let prevWasQuantifier = false;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+
+    if (ch === '\\') {
+      if (i + 1 >= pattern.length) return false;
+      i++;
+      prevAtomWasWildcard = false;
+      prevWasQuantifier = false;
+      continue;
     }
+
+    if (inClass) {
+      if (ch === ']') {
+        inClass = false;
+        prevAtomWasWildcard = false;
+        prevWasQuantifier = false;
+      }
+      continue;
+    }
+
+    if (ch === '[') {
+      inClass = true;
+      prevAtomWasWildcard = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      if (stack.length > MAX_REGEX_PAREN_DEPTH) return false;
+      if (pattern[i + 1] === '?' && pattern[i + 2] === ':') {
+        i += 2;
+      }
+      prevAtomWasWildcard = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length === 0) return false;
+      const frame = stack.pop();
+      // Peek past whitespace? Regex doesn't ignore spaces, check immediate next char
+      const next = pattern[i + 1];
+      const isRepetition = next === '+' || next === '*' || next === '{';
+      const isQuantified = isRepetition || next === '?';
+      if (isQuantified && frame.hasQuantifier) return false;
+      if (isRepetition && frame.hasAlternation) return false;
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1];
+        if (frame.hasQuantifier || isQuantified) parent.hasQuantifier = true;
+        if (frame.hasAlternation) parent.hasAlternation = true;
+      }
+      prevAtomWasWildcard = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === '|') {
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasAlternation = true;
+      }
+      prevAtomWasWildcard = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === '.') {
+      prevAtomWasWildcard = true;
+      prevWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === '+' || ch === '*' || ch === '?') {
+      // Non-greedy modifier right after a quantifier (e.g. "+?", "*?", "??", "}?")
+      if (ch === '?' && prevWasQuantifier) {
+        prevWasQuantifier = false;
+        prevAtomWasWildcard = false;
+        continue;
+      }
+      totalQuantifiers++;
+      if (totalQuantifiers > MAX_REGEX_QUANTIFIERS) return false;
+      if (prevAtomWasWildcard) {
+        quantifiedWildcards++;
+        if (quantifiedWildcards > MAX_REGEX_QUANTIFIED_WILDCARDS) return false;
+      }
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      prevWasQuantifier = true;
+      prevAtomWasWildcard = false;
+      continue;
+    }
+
+    if (ch === '{') {
+      const m = pattern.slice(i).match(/^\{(\d+)(?:,(\d*))?\}/);
+      if (m) {
+        const minRep = Number(m[1]);
+        const maxRep = m[2] ? Number(m[2]) : minRep;
+        if (minRep > 30 || maxRep > 30) return false;
+        totalQuantifiers++;
+        if (totalQuantifiers > MAX_REGEX_QUANTIFIERS) return false;
+        if (prevAtomWasWildcard) {
+          quantifiedWildcards++;
+          if (quantifiedWildcards > MAX_REGEX_QUANTIFIED_WILDCARDS) return false;
+        }
+        if (stack.length > 0) {
+          stack[stack.length - 1].hasQuantifier = true;
+        }
+        i += m[0].length - 1;
+        prevWasQuantifier = true;
+        prevAtomWasWildcard = false;
+        continue;
+      }
+    }
+
+    prevAtomWasWildcard = false;
+    prevWasQuantifier = false;
   }
-  // Reject nested quantifiers: group containing a quantifier (+, *, {) followed by another quantifier
-  if (/\([^)]*(?:[+*]|\{\d+,?\d*\})[^)]*\)\s*(?:[+*?]|\{\d+)/.test(pattern)) {
-    return false;
-  }
-  // Reject quantified alternation inside group followed by quantifier: (a|b)+ or (a|ab)*
-  if (/\([^)]*\|[^)]*\)\s*(?:[+*]|\{\d+)/.test(pattern)) {
-    return false;
-  }
+
+  if (inClass || stack.length !== 0) return false;
   return true;
 }
 
@@ -99,8 +215,21 @@ function lexQuery(raw) {
       }
     }
 
-    // Quoted exact phrase "..."
+    // Spaced inch quote after a number token (e.g. `2.5 " ssd` or `27 "`): treat as inch unit, not phrase!
     if (src[i] === '"') {
+      const prevTok = tokens[tokens.length - 1];
+      const afterQuoteIsBoundary = i + 1 >= src.length || /[\s()|]/.test(src[i + 1]);
+      if (
+        !negated &&
+        prevTok &&
+        prevTok.type === 'WORD' &&
+        /^\d+(?:[.,]\d+)?$/.test(prevTok.value) &&
+        afterQuoteIsBoundary
+      ) {
+        tokens.push({ type: 'WORD', value: '"', negated: false });
+        i++;
+        continue;
+      }
       i++;
       let phrase = '';
       while (i < src.length && src[i] !== '"') {
@@ -174,6 +303,10 @@ function lexQuery(raw) {
     if (!negated && (word === 'AND' || word === '&&')) {
       continue;
     }
+    if (!negated && word === 'NOT') {
+      tokens.push({ type: 'NOT_OP' });
+      continue;
+    }
 
     // Ignore incomplete trailing operator prefixes while user is actively typing ("shop:", "price:", "cat:", "-")
     if (/^(?:price|cena|цена|shop|store|veikals|магаз|rating|reitings|рейтинг|cat|category|kat):$/i.test(word)) {
@@ -191,17 +324,95 @@ function lexQuery(raw) {
   return collapseAdjacentTokens(tokens);
 }
 
+// Single-letter Cyrillic units recognized after a number token.
+// 'л' is unambiguous; 'в'/'а'/'м'/'г' keep fallbackPair so "iphone 15 в риге" is never corrupted.
+const CYRILLIC_SINGLE_LETTER_UNITS = new Set(['л', 'в', 'а', 'м', 'г']);
+
 /**
- * Merge adjacent NUMBER + UNAMBIGUOUS UNIT tokens ("8" "gb" -> "8gb", "8" "гб" -> "8gb")
- * and two-word tech synonyms ("usb" "c" -> "usbc", "full" "hd" -> "fhd", "wi" "fi" -> "wifi").
- * Does NOT collapse single-letter ambiguous words ("15 в", "15 a", "2024 г") across a space!
+ * Merge adjacent NUMBER + UNAMBIGUOUS UNIT tokens ("8" "gb" -> "8gb", "8" "гб" -> "8gb"),
+ * spaced "5600mt / s" / "5600 mt / s", standalone Cyrillic single-letter units ("1.5 л" -> "1.5l"),
+ * and multi-word tech synonyms ("usb" "c" -> "usbc", "usb" "veids-c" -> "usbc", "full" "hd" -> "fhd").
+ * Does NOT corrupt phrases like "iphone 15 в риге" or "iphone 15 a grade"!
  */
 function collapseAdjacentTokens(tokens) {
   const out = [];
   for (let i = 0; i < tokens.length; i++) {
     const cur = tokens[i];
     const next = tokens[i + 1];
+    const next2 = tokens[i + 2];
+    const next3 = tokens[i + 3];
+
+    // Spaced "5600 mt / s" (4 tokens)
+    if (
+      cur.type === 'WORD' &&
+      /^\d+(?:[.,]\d+)?$/.test(cur.value) &&
+      next?.type === 'WORD' && !next.negated && stripDiacritics(next.value) === 'mt' &&
+      next2?.type === 'WORD' && !next2.negated && next2.value === '/' &&
+      next3?.type === 'WORD' && !next3.negated && stripDiacritics(next3.value) === 's'
+    ) {
+      const num = cur.value.replace(',', '.');
+      out.push({
+        type: 'UNIT_WORD',
+        value: `${num}mhz`,
+        raw: `${cur.value}mt/s`,
+        negated: cur.negated,
+      });
+      i += 3;
+      continue;
+    }
+
+    // Spaced "5600mt / s" (3 tokens)
+    if (
+      cur.type === 'WORD' &&
+      /^\d+(?:[.,]\d+)?mt$/i.test(cur.value) &&
+      next?.type === 'WORD' && !next.negated && next.value === '/' &&
+      next2?.type === 'WORD' && !next2.negated && stripDiacritics(next2.value) === 's'
+    ) {
+      const num = cur.value.slice(0, -2).replace(',', '.');
+      out.push({
+        type: 'UNIT_WORD',
+        value: `${num}mhz`,
+        raw: `${cur.value}/s`,
+        negated: cur.negated,
+      });
+      i += 2;
+      continue;
+    }
+
+    // 3-word exact tech synonyms ("usb type c", "usb veids c")
+    if (
+      cur.type === 'WORD' &&
+      next?.type === 'WORD' && !next.negated &&
+      next2?.type === 'WORD' && !next2.negated
+    ) {
+      const triCanon = canonicalizeSynonym(`${cur.value} ${next.value} ${next2.value}`);
+      if (triCanon) {
+        out.push({
+          type: 'WORD',
+          value: triCanon,
+          raw: `${cur.value} ${next.value} ${next2.value}`,
+          negated: cur.negated,
+        });
+        i += 2;
+        continue;
+      }
+    }
+
     if (cur.type === 'WORD' && next && next.type === 'WORD' && !next.negated) {
+      // Spaced slash spec: "18/256 gb" -> "18/256gb" so it compiles as SLASH_SPEC
+      if (
+        /^\d+(?:[.,]\d+)?[/+]\d+(?:[.,]\d+)?$/.test(cur.value) &&
+        /^(?:gb|tb|mb|гб|тб|мб)$/i.test(stripDiacritics(next.value))
+      ) {
+        out.push({
+          type: 'WORD',
+          value: `${cur.value}${next.value}`,
+          raw: `${cur.value} ${next.value}`,
+          negated: cur.negated,
+        });
+        i++;
+        continue;
+      }
       if (/^\d+(?:[.,]\d+)?$/.test(cur.value)) {
         const nextRaw = stripDiacritics(next.value).trim();
         const unit = normalizeUnit(next.value);
@@ -213,10 +424,29 @@ function collapseAdjacentTokens(tokens) {
           nextRaw === 'mt/s';
         if (safeToCollapse && KNOWN_UNITS.has(unit)) {
           const num = cur.value.replace(',', '.');
+          const rawStr = nextRaw === '"' ? `${cur.value}"` : `${cur.value} ${next.value}`;
+          out.push({
+            type: 'UNIT_WORD',
+            value: `${num}${unit}`,
+            raw: rawStr,
+            negated: cur.negated,
+          });
+          i++;
+          continue;
+        }
+        // Standalone Cyrillic single-letter units ("1.5 л", "12 в", "2 а", "2 м", "500 г")
+        // Allow 'л' always (unambiguous); allow 'в'/'а'/'м'/'г' on non-negated terms with fallbackPair
+        if (
+          CYRILLIC_SINGLE_LETTER_UNITS.has(nextRaw) &&
+          KNOWN_UNITS.has(unit) &&
+          (nextRaw === 'л' || !cur.negated)
+        ) {
+          const num = cur.value.replace(',', '.');
           out.push({
             type: 'UNIT_WORD',
             value: `${num}${unit}`,
             raw: `${cur.value} ${next.value}`,
+            fallbackPair: [num, nextRaw],
             negated: cur.negated,
           });
           i++;
@@ -301,12 +531,12 @@ function tryParseOperator(word, negated) {
     }
   }
 
-  // rating>=4 | rating>4 | rating<4 | rating:4.5+
-  const ratingMatch = word.match(/^(?:rating|reitings|рейтинг)(>=|<=|>|<|:)(\d+(?:[.,]\d+)?)\+?$/i);
+  // rating>=4 | rating>4 | rating:>4 | rating:>=4 | rating<4 | rating:4.5+
+  const ratingMatch = word.match(/^(?:rating|reitings|рейтинг)(?::(>=|<=|>|<)?|(>=|<=|>|<))(\d+(?:[.,]\d+)?)\+?$/i);
   if (ratingMatch) {
-    const val = Number(ratingMatch[2].replace(',', '.'));
+    const val = Number(ratingMatch[3].replace(',', '.'));
     if (Number.isFinite(val)) {
-      const op = ratingMatch[1] === ':' ? '>=' : ratingMatch[1];
+      const op = ratingMatch[1] || ratingMatch[2] || '>=';
       return { type: 'RATING', op, value: val, negated };
     }
   }
@@ -385,6 +615,12 @@ export function parseQuery(raw, options = {}) {
     if (pos >= tokens.length || depth > MAX_PARSE_DEPTH) return null;
     const tok = tokens[pos];
 
+    if (tok.type === 'NOT_OP') {
+      pos++;
+      const inner = parseFactor(depth + 1);
+      return inner ? { type: 'NOT', child: inner } : null;
+    }
+
     if (tok.type === 'NOT_GROUP') {
       pos++;
       if (pos < tokens.length && tokens[pos].type === 'LPAREN') {
@@ -421,6 +657,8 @@ export function parseQuery(raw, options = {}) {
     hasOperators: tokens.some(
       (t) =>
         t.negated ||
+        t.type === 'NOT_OP' ||
+        t.type === 'NOT_GROUP' ||
         t.type === 'OR' ||
         t.type === 'PHRASE' ||
         t.type === 'REGEX' ||
@@ -442,10 +680,10 @@ function compileLeaf(tok, allowRegex, warnings) {
       .replace(/(\d+),(\d{1,2})(?!\d)/g, '$1.$2')
       .replace(/(\d+)\s*[х×]\s*(\d+)/g, '$1x$2');
 
-    // Bidirectional synonym check ("type-c" -> "usbc", "1080p" -> "fhd", "uhd" -> "4k")
+    // Exact bidirectional synonym check ("type-c" -> "usbc", "1080p" -> "fhd", "uhd" -> "4k")
     const syn = canonicalizeSynonym(clean);
     if (syn) {
-      return { type: 'WORD', value: syn, compact: syn, parts: [syn], raw: tok.value };
+      return { type: 'WORD', value: syn, compact: syn, parts: [syn], raw: tok.raw || tok.value };
     }
 
     // Single token number+unit like "16гб", "16gb", "3.5mm", "5600mt/s", "27''"
@@ -453,11 +691,30 @@ function compileLeaf(tok, allowRegex, warnings) {
     if (numUnit) {
       const unit = normalizeUnit(numUnit[2]);
       if (KNOWN_UNITS.has(unit)) {
-        return { type: 'UNIT_WORD', value: `${numUnit[1]}${unit}`, original: clean };
+        return { type: 'UNIT_WORD', value: `${numUnit[1]}${unit}`, original: tok.raw || tok.value };
       }
     }
 
-    // Compound slash/kit with Cyrillic unit like "8/256гб" or "2x8гб"
+    // Slash RAM/storage specs like "18/256gb", "8/256гб", "16/1tb":
+    // Require exact slash token OR explicit RAM+storage capacities ("18gb" + "256gb")
+    // so "18/256gb" NEVER falsely matches "Apple iPhone 18 Pro 256GB"!
+    const slashSpec = clean.match(/^(\d+(?:\.\d+)?)[/+](\d+(?:\.\d+)?)(gb|tb|mb|гб|тб|мб)$/);
+    if (slashSpec) {
+      const first = slashSpec[1];
+      const second = slashSpec[2];
+      const unit = normalizeUnit(slashSpec[3]);
+      const firstNum = Number(first);
+      const firstUnit = firstNum >= 1 && firstNum <= 128 && (unit === 'gb' || unit === 'tb') ? 'gb' : unit;
+      return {
+        type: 'SLASH_SPEC',
+        slashToken: `${first}/${second}${unit}`,
+        firstCap: `${first}${firstUnit}`,
+        secondCap: `${second}${unit}`,
+        raw: tok.raw || tok.value,
+      };
+    }
+
+    // Compound kit with Cyrillic unit like "2x8гб"
     const compoundCyr = clean.replace(/(гб|тб|мб)(?=$|[^a-zа-я0-9])/g, (_, u) => normalizeUnit(u));
     const parts = cleanNonDecimalDots(compoundCyr)
       .replace(/[^a-zа-я0-9.]+/g, ' ')
@@ -469,11 +726,16 @@ function compileLeaf(tok, allowRegex, warnings) {
     // Ignore pure punctuation tokens (bare "-", "+", "/", "&") so they never wipe out 100% of results!
     if (!compact && parts.length === 0) return null;
 
-    return { type: 'WORD', value: compoundCyr, compact, parts, raw: tok.value };
+    return { type: 'WORD', value: compoundCyr, compact, parts, raw: tok.raw || tok.value };
   }
 
   if (tok.type === 'UNIT_WORD') {
-    return { type: 'UNIT_WORD', value: tok.value, original: tok.raw };
+    return {
+      type: 'UNIT_WORD',
+      value: tok.value,
+      original: tok.raw || tok.value,
+      fallbackPair: tok.fallbackPair || null,
+    };
   }
 
   if (tok.type === 'PHRASE') {
@@ -515,14 +777,34 @@ function evalNode(node, item, price, inNot) {
       return !evalNode(node.child, item, price, true);
 
     case 'UNIT_WORD':
-      return item._index.tokens.has(node.value);
+      if (item._index.tokens.has(node.value)) return true;
+      if (node.fallbackPair) {
+        return (
+          item._index.tokens.has(node.fallbackPair[0]) &&
+          item._index.tokens.has(node.fallbackPair[1])
+        );
+      }
+      return false;
+
+    case 'SLASH_SPEC': {
+      const toks = item._index.tokens;
+      if (toks.has(node.slashToken)) return true;
+      return toks.has(node.firstCap) && toks.has(node.secondCap);
+    }
 
     case 'WORD': {
       const idx = item._index;
       if (idx.tokens.has(node.value) || (node.compact && idx.tokens.has(node.compact))) {
         return true;
       }
-      if (node.parts.length > 1) {
+      // For hyphenated word+short-version compounds like "wifi-6", "wifi-6e", "usb-3.2", "ddr-5",
+      // require the joined version token (node.compact) instead of loose non-adjacent parts
+      // so "wifi-6" does NOT falsely match "Archer C6 Wi-Fi 5"!
+      const isAlphaVersionCompound =
+        node.parts.length === 2 &&
+        /^[a-zа-я]+$/.test(node.parts[0]) &&
+        /^\d{1,2}(?:\.\d+)?[a-z]?$/.test(node.parts[1]);
+      if (node.parts.length > 1 && !isAlphaVersionCompound) {
         if (node.parts.every((p) => idx.tokens.has(p))) return true;
       }
       // For negated terms (-pro, -mini, -lite), avoid loose prefix/substring over-matching
@@ -596,31 +878,52 @@ function evalNode(node, item, price, inNot) {
   }
 }
 
-function collectPositiveTermsFromNode(node, out) {
+function collectPositiveTermsFromNode(node, state) {
   if (!node) return;
   switch (node.type) {
-    case 'AND':
+    case 'AND': {
+      const local = { terms: [], hasWord: false };
+      let firstOr = null;
       for (const c of node.children) {
-        // Do NOT flatten OR sub-branches into AND! (e.g. "rtx (4070 | 4070ti)" -> sends "rtx")
-        if (c.type !== 'OR' && c.type !== 'NOT') {
-          collectPositiveTermsFromNode(c, out);
+        // Do NOT flatten OR sub-branches into AND when outer words exist ("rtx (4070 | 4070ti)" -> "rtx")
+        if (c.type === 'OR') {
+          if (!firstOr) firstOr = c;
+        } else if (c.type !== 'NOT') {
+          collectPositiveTermsFromNode(c, local);
         }
       }
+      // If AND contains an OR and NO non-unit positive words (only operators or bare unit like 256gb),
+      // keep the first OR branch's words rather than returning empty or bare "256gb"!
+      if (!local.hasWord && firstOr && firstOr.children[0]) {
+        const orFirst = { terms: [], hasWord: false };
+        collectPositiveTermsFromNode(firstOr.children[0], orFirst);
+        state.terms.push(...orFirst.terms, ...local.terms);
+        if (orFirst.hasWord) state.hasWord = true;
+      } else {
+        state.terms.push(...local.terms);
+        if (local.hasWord) state.hasWord = true;
+      }
       break;
+    }
     case 'OR':
       // Only reached when OR is the root (no outer required words): pick first branch's positive terms
-      if (node.children[0]) collectPositiveTermsFromNode(node.children[0], out);
+      if (node.children[0]) collectPositiveTermsFromNode(node.children[0], state);
       break;
     case 'NOT':
       break;
     case 'WORD':
-      out.push(node.raw || node.value);
+      state.terms.push(node.raw || node.value);
+      state.hasWord = true;
       break;
     case 'UNIT_WORD':
-      out.push(node.value);
+      state.terms.push(node.original || node.value);
+      break;
+    case 'SLASH_SPEC':
+      state.terms.push(node.raw || node.slashToken);
       break;
     case 'PHRASE':
-      out.push(node.raw || node.value);
+      state.terms.push(node.raw || node.value);
+      state.hasWord = true;
       break;
     default:
       break;
@@ -629,16 +932,17 @@ function collectPositiveTermsFromNode(node, out) {
 
 /**
  * AST-based upstream query extractor safe to send to salidzini.lv / kurpirkt.lv.
- * Strips negations, operators, regexes, and does NOT flatten OR branches into implicit AND:
+ * Strips negations, operators, regexes, preserves original unit spelling (2.5", 5600mt/s),
+ * and does NOT flatten OR branches into implicit AND:
  *   'rtx (4070 | 4070ti) -super -shop:joom price:400..700' -> 'rtx'
  *   'rtx 4070 -super -(ti | laptop) "12gb" price:400..700' -> 'rtx 4070 12gb'
  */
 export function extractUpstreamQuery(raw) {
   const parsed = parseQuery(raw);
   if (!parsed.ast) return '';
-  const parts = [];
-  collectPositiveTermsFromNode(parsed.ast, parts);
-  return parts.join(' ').replace(/\s+/g, ' ').trim();
+  const state = { terms: [], hasWord: false };
+  collectPositiveTermsFromNode(parsed.ast, state);
+  return state.terms.join(' ').replace(/\s+/g, ' ').trim();
 }
 
 function extractMinPriceFromAst(node) {

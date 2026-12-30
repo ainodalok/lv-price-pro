@@ -15,6 +15,7 @@ Setup (one-time):
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import shutil
@@ -32,6 +33,36 @@ ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 RELEASE = ROOT / "release"
 AMO_BASE = "https://addons.mozilla.org/api/v5"
+
+
+class AmoHttpError(RuntimeError):
+    def __init__(self, code: int, method: str, url: str, body: str):
+        super().__init__(f"HTTP {code} {method} {url}: {body}")
+        self.code = code
+        self.method = method
+        self.url = url
+        self.body = body
+
+
+class CrossHostSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header whenever redirecting across hosts/origins (prevents JWT leak to CDN/S3)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_u = urllib.parse.urlparse(req.full_url)
+            new_u = urllib.parse.urlparse(new_req.full_url)
+            old_origin = (old_u.scheme.lower(), (old_u.hostname or "").lower(), old_u.port)
+            new_origin = (new_u.scheme.lower(), (new_u.hostname or "").lower(), new_u.port)
+            if old_origin != new_origin:
+                for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                    for hdr_name in list(hdr_dict.keys()):
+                        if hdr_name.lower() == "authorization":
+                            del hdr_dict[hdr_name]
+        return new_req
+
+
+HTTP_OPENER = urllib.request.build_opener(CrossHostSafeRedirectHandler())
 
 
 def b64url(data: bytes) -> str:
@@ -106,21 +137,57 @@ def api_request(
     body: bytes | None = None,
     content_type: str | None = None,
     expect_json: bool = True,
+    send_auth: bool | None = None,
 ):
+    if send_auth is None:
+        send_auth = (urllib.parse.urlparse(url).hostname or "").lower() == "addons.mozilla.org"
     headers = {
-        "Authorization": f"JWT {make_jwt(issuer, secret)}",
-        "User-Agent": "LVPricePro-AMO-Signer/1.2",
+        "User-Agent": "LVPricePro-AMO-Signer/1.3",
     }
+    if send_auth:
+        headers["Authorization"] = f"JWT {make_jwt(issuer, secret)}"
     if content_type:
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with HTTP_OPENER.open(req, timeout=60) as resp:
             raw = resp.read()
             return json.loads(raw.decode("utf-8")) if expect_json else raw
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {e.code} {method} {url}: {err_body}") from e
+        raise AmoHttpError(e.code, method, url, err_body) from e
+
+
+def api_request_with_retry(
+    method: str,
+    url: str,
+    issuer: str,
+    secret: str,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    expect_json: bool = True,
+    max_retries: int = 3,
+    send_auth: bool | None = None,
+):
+    """Retry transient network/timeout/HTTPConnection errors up to `max_retries` times."""
+    for attempt in range(max_retries + 1):
+        try:
+            return api_request(
+                method,
+                url,
+                issuer,
+                secret,
+                body=body,
+                content_type=content_type,
+                expect_json=expect_json,
+                send_auth=send_auth,
+            )
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
+            if isinstance(exc, urllib.error.HTTPError) or attempt >= max_retries:
+                raise
+            wait_s = 2 * (attempt + 1)
+            print(f"    Transient error ({exc}); retrying in {wait_s}s ({attempt + 1}/{max_retries})...")
+            time.sleep(wait_s)
 
 
 def find_gh_cli() -> str | None:
@@ -139,9 +206,12 @@ def main():
     manifest_path = DIST / "firefox" / "manifest.json"
     xpi_path = DIST / "lv-price-pro-firefox.xpi"
     src_path = DIST / "lv-price-pro-source.zip"
-    if not manifest_path.exists() or not xpi_path.exists():
-        print("Building fresh dist/ first...")
+
+    if "--no-build" not in sys.argv:
+        print("Building fresh dist/ via build.py...")
         subprocess.run([sys.executable, str(ROOT / "build.py")], check=True)
+    elif not manifest_path.exists() or not xpi_path.exists():
+        raise RuntimeError("Missing dist/ artifacts and --no-build was passed.")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     version = manifest["version"]
@@ -157,12 +227,12 @@ def main():
     upload_uuid = upload["uuid"]
     print(f"  Upload UUID: {upload_uuid} (waiting for AMO validator...)")
 
-    # Step 2: Poll upload validation
+    # Step 2: Poll upload validation (with transient error retries)
     for _ in range(45):
         if upload.get("processed"):
             break
         time.sleep(2)
-        upload = api_request("GET", f"{AMO_BASE}/addons/upload/{upload_uuid}/", issuer, secret)
+        upload = api_request_with_retry("GET", f"{AMO_BASE}/addons/upload/{upload_uuid}/", issuer, secret)
 
     if not upload.get("processed"):
         raise RuntimeError("Timed out waiting for AMO upload validation.")
@@ -171,11 +241,13 @@ def main():
         raise RuntimeError(f"AMO validation FAILED:\n{json.dumps(msgs, indent=2, ensure_ascii=False)}")
     print("  Validation PASSED (0 errors).")
 
-    # Step 3: Create unlisted version (attaching clean source zip as well)
+    # Step 3: Create unlisted version (with 404 first-time addon creation & 400/409 already-exists resume)
     guid_enc = urllib.parse.quote(guid, safe="")
+    version_enc = urllib.parse.quote(version, safe="")
+    approval_notes = "Zero-dependency vanilla JS bundle built with Python 3.10+ stdlib via build.py."
     ver_fields = {
         "upload": upload_uuid,
-        "approval_notes": "Zero-dependency vanilla JS bundle built with Python 3.10+ stdlib via build.py.",
+        "approval_notes": approval_notes,
     }
     ver_files = {}
     if src_path.exists():
@@ -183,11 +255,67 @@ def main():
 
     vbody, vctype = encode_multipart(ver_fields, ver_files)
     ver_url = f"{AMO_BASE}/addons/addon/{guid_enc}/versions/"
-    ver_obj = api_request("POST", ver_url, issuer, secret, vbody, vctype)
-    ver_id = ver_obj["id"]
-    print(f"  Version created (id={ver_id}). Waiting for Mozilla signing...")
+    try:
+        ver_obj = api_request("POST", ver_url, issuer, secret, vbody, vctype)
+        ver_id = ver_obj["id"]
+        print(f"  Version created (id={ver_id}). Waiting for Mozilla signing...")
+    except AmoHttpError as e:
+        if e.code == 404:
+            print("  Add-on not found on AMO (HTTP 404); registering via POST /api/v5/addons/addon/...")
+            addon_payload = json.dumps(
+                {
+                    "version": {
+                        "upload": upload_uuid,
+                        "approval_notes": approval_notes,
+                    }
+                }
+            ).encode("utf-8")
+            addon_obj = api_request(
+                "POST",
+                f"{AMO_BASE}/addons/addon/",
+                issuer,
+                secret,
+                addon_payload,
+                "application/json",
+            )
+            ver_obj = (
+                addon_obj.get("latest_unlisted_version")
+                or addon_obj.get("current_version")
+                or api_request_with_retry(
+                    "GET",
+                    f"{AMO_BASE}/addons/addon/{guid_enc}/versions/{version_enc}/",
+                    issuer,
+                    secret,
+                )
+            )
+            ver_id = ver_obj["id"]
+            if src_path.exists():
+                sbody, sctype = encode_multipart(
+                    {},
+                    {"source": (src_path.name, src_path.read_bytes(), "application/zip")},
+                )
+                ver_obj = api_request(
+                    "PATCH",
+                    f"{AMO_BASE}/addons/addon/{guid_enc}/versions/{ver_id}/",
+                    issuer,
+                    secret,
+                    sbody,
+                    sctype,
+                )
+            print(f"  Add-on registered & version created (id={ver_id}). Waiting for Mozilla signing...")
+        elif e.code in (400, 409) and ("already exists" in e.body.lower() or "duplicate" in e.body.lower()):
+            print(f"  Version {version} already exists on AMO (HTTP {e.code}); resuming status polling...")
+            ver_obj = api_request_with_retry(
+                "GET",
+                f"{AMO_BASE}/addons/addon/{guid_enc}/versions/{version_enc}/",
+                issuer,
+                secret,
+            )
+            ver_id = ver_obj["id"]
+        else:
+            raise
 
-    # Step 4: Poll version status until signed file URL is ready
+    # Step 4: Poll version status until signed file URL is ready (with transient error retries)
     file_url = None
     for attempt in range(60):
         fobj = ver_obj.get("file") or {}
@@ -201,14 +329,19 @@ def main():
         if attempt % 5 == 0:
             print(f"    status={status or 'pending'} ({attempt * 3}s)...")
         time.sleep(3)
-        ver_obj = api_request("GET", f"{AMO_BASE}/addons/addon/{guid_enc}/versions/{ver_id}/", issuer, secret)
+        ver_obj = api_request_with_retry(
+            "GET",
+            f"{AMO_BASE}/addons/addon/{guid_enc}/versions/{ver_id}/",
+            issuer,
+            secret,
+        )
 
     if not file_url:
         raise RuntimeError(f"Timed out waiting for signed XPI. Last state: {json.dumps(ver_obj, ensure_ascii=False)}")
 
     # Step 5: Download signed XPI & verify META-INF/mozilla.rsa
     print(f"  Downloading signed XPI from {file_url} ...")
-    signed_bytes = api_request("GET", file_url, issuer, secret, expect_json=False)
+    signed_bytes = api_request_with_retry("GET", file_url, issuer, secret, expect_json=False)
 
     RELEASE.mkdir(parents=True, exist_ok=True)
     out_xpi = RELEASE / f"lv-price-pro-{version}-firefox-signed.xpi"
@@ -219,6 +352,16 @@ def main():
         if "META-INF/mozilla.rsa" not in names:
             raise RuntimeError("Downloaded XPI is missing META-INF/mozilla.rsa signature!")
     print(f"  Signed & verified: {out_xpi} ({len(signed_bytes) / 1024:.1f} KB, META-INF/mozilla.rsa OK)")
+
+    # Stage sibling release artifacts if missing so SHA256SUMS is never incomplete
+    staging_map = [
+        (DIST / "lv-price-pro-chromium.zip", RELEASE / f"lv-price-pro-{version}-chromium.zip"),
+        (DIST / "userscript" / "lv-price-pro.user.js", RELEASE / f"lv-price-pro-{version}.user.js"),
+    ]
+    for src_artifact, dst_artifact in staging_map:
+        if not dst_artifact.exists() and src_artifact.exists():
+            shutil.copy2(src_artifact, dst_artifact)
+            print(f"  Staged {src_artifact.relative_to(ROOT)} -> {dst_artifact.relative_to(ROOT)}")
 
     # Step 6: Update SHA256SUMS and attach to GitHub Release v{version}
     sums_path = RELEASE / f"SHA256SUMS-{version}.txt"
@@ -233,27 +376,30 @@ def main():
         if fp.exists():
             digest = hashlib.sha256(fp.read_bytes()).hexdigest()
             sum_lines.append(f"{digest}  {fname}")
-    sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+    sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8", newline="\n")
     print("  Updated SHA256SUMS:\n" + "\n".join("    " + l for l in sum_lines))
 
     gh = find_gh_cli()
     if gh and "--no-gh" not in sys.argv:
         tag = f"v{version}"
+        gh_cmd = [
+            gh,
+            "release",
+            "upload",
+            tag,
+            str(out_xpi),
+            f"{sums_path}#SHA256SUMS.txt",
+            "--clobber",
+        ]
         print(f"  Uploading signed XPI & SHA256SUMS to GitHub Release {tag}...")
-        subprocess.run(
-            [
-                gh,
-                "release",
-                "upload",
-                tag,
-                str(out_xpi),
-                f"{sums_path}#SHA256SUMS.txt",
-                "--clobber",
-            ],
-            cwd=str(ROOT),
-            check=True,
-        )
-        print(f"  DONE! Signed Firefox XPI is now live on GitHub Release {tag}.")
+        try:
+            subprocess.run(gh_cmd, cwd=str(ROOT), check=True)
+            print(f"  DONE! Signed Firefox XPI is now live on GitHub Release {tag}.")
+        except (subprocess.CalledProcessError, OSError) as exc:
+            manual_cmd = f'gh release upload {tag} "{out_xpi}" "{sums_path}#SHA256SUMS.txt" --clobber'
+            print(f"  WARNING: GitHub Release upload failed ({exc}).", file=sys.stderr)
+            print("  Signed XPI and SHA256SUMS are preserved locally in release/.", file=sys.stderr)
+            print(f"  Run manually to finish upload:\n    {manual_cmd}", file=sys.stderr)
     else:
         print("  Skipped GitHub Release upload (--no-gh or gh CLI not found).")
 

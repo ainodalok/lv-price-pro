@@ -2,6 +2,8 @@
 // Built 100% with safe DOM APIs (zero innerHTML -> AMO addons-linter clean)
 
 import {
+  ACCESSORY_BRANDS,
+  ACCESSORY_STOPWORDS,
   DEFAULT_BLACKLIST_SUGGESTIONS,
   HASH_PREFIX,
   TRUSTED_LV_SHOPS,
@@ -1579,6 +1581,10 @@ export class LvPriceProApp {
       trustedShops: this.settings.trustedShops,
       sessionHiddenShops: this.sessionHiddenShops,
       sessionOnlyShops: this.sessionOnlyShops,
+      accessoryStopwords: this.settings.accessoryStopwords,
+      accessoryBrands: this.settings.accessoryBrands,
+      accessoryCheckPrepositions: this.settings.accessoryCheckPrepositions,
+      accessoryCheckCategory: this.settings.accessoryCheckCategory,
       sortBy: this.settings.sortBy,
     });
 
@@ -2575,6 +2581,18 @@ export class LvPriceProApp {
       this.settings.trustedShops.join(', ')
     );
 
+    const accWordsTextarea = h(
+      'textarea',
+      { className: 'lvpp-textarea', id: 'lvpp-acc-words-textarea' },
+      this.settings.accessoryStopwords.join(', ')
+    );
+
+    const accBrandsTextarea = h(
+      'textarea',
+      { className: 'lvpp-textarea', id: 'lvpp-acc-brands-textarea' },
+      this.settings.accessoryBrands.join(', ')
+    );
+
     const importTextarea = h('textarea', {
       className: 'lvpp-textarea',
       id: 'lvpp-import-textarea',
@@ -2695,6 +2713,89 @@ export class LvPriceProApp {
               },
             }),
             h('span', null, 'Увеличение фото при наведении (Hover-zoom)')
+          )
+        )
+      ),
+      h(
+        'div',
+        { className: 'lvpp-field-group' },
+        h('div', { className: 'lvpp-field-label' }, 'Фильтр «Без аксессуаров» — правила и свои стоп-слова / бренды'),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+          h(
+            'label',
+            { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },
+            h('input', {
+              type: 'checkbox',
+              checked: this.settings.accessoryCheckPrepositions,
+              onChange: async (e) => {
+                this.settings.accessoryCheckPrepositions = e.target.checked;
+                await this.persistSettings();
+                if (this.pageType === 'results') this.refreshView();
+              },
+            }),
+            h('span', null, 'Отсекать по предлогам совместимости (for / priekš / do / na / für / для + запрос)')
+          ),
+          h(
+            'label',
+            { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },
+            h('input', {
+              type: 'checkbox',
+              checked: this.settings.accessoryCheckCategory,
+              onChange: async (e) => {
+                this.settings.accessoryCheckCategory = e.target.checked;
+                await this.persistSettings();
+                if (this.pageType === 'results') this.refreshView();
+              },
+            }),
+            h('span', null, 'Отсекать по конечной категории товара (Vāciņi, Stikli, Aksesuāri, Rezerves daļas…)')
+          )
+        ),
+        h('div', { className: 'lvpp-small lvpp-muted', style: { marginTop: '4px' } }, 'Стоп-слова аксессуаров (через запятую, * в конце = префикс, напр. aizsarg*):'),
+        accWordsTextarea,
+        h('div', { className: 'lvpp-small lvpp-muted', style: { marginTop: '4px' } }, 'Чисто аксессуарные бренды (через запятую — отключаются, если сам ищешь бренд):'),
+        accBrandsTextarea,
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
+              id: 'lvpp-save-acc-rules',
+              onClick: async () => {
+                const parseList = (txt) =>
+                  [...new Set(String(txt || '').split(/[,\n]+/).map((s) => s.toLowerCase().trim()).filter(Boolean))];
+                this.settings.accessoryStopwords = parseList(accWordsTextarea.value);
+                this.settings.accessoryBrands = parseList(accBrandsTextarea.value);
+                await this.persistSettings();
+                this.showToast(
+                  `Сохранено: ${this.settings.accessoryStopwords.length} слов, ${this.settings.accessoryBrands.length} брендов`
+                );
+                if (this.pageType === 'results') this.refreshView();
+              },
+            },
+            'Сохранить правила аксессуаров'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'lvpp-btn lvpp-btn-sm',
+              onClick: async () => {
+                this.settings.accessoryStopwords = [...ACCESSORY_STOPWORDS];
+                this.settings.accessoryBrands = [...ACCESSORY_BRANDS];
+                this.settings.accessoryCheckPrepositions = true;
+                this.settings.accessoryCheckCategory = true;
+                await this.persistSettings();
+                this.openSettingsModal();
+                if (this.pageType === 'results') this.refreshView();
+                this.showToast('Правила аксессуаров сброшены по умолчанию');
+              },
+            },
+            'По умолчанию'
           )
         )
       ),

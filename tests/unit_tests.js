@@ -2,7 +2,7 @@
 
 import { kurpirktAdapter } from '../src/adapters/kurpirkt.js';
 import { salidziniAdapter } from '../src/adapters/salidzini.js';
-import { applyPipeline } from '../src/core/filterEngine.js';
+import { applyPipeline, isLikelyAccessory } from '../src/core/filterEngine.js';
 import { evaluateQuery, extractMinPriceFromQuery, extractUpstreamQuery, parseQuery } from '../src/core/queryParser.js';
 import { isChallengeDocument } from '../src/core/safety.js';
 import { buildSearchIndex, extractSkus, generateQueryVariants } from '../src/core/tokenizer.js';
@@ -280,6 +280,51 @@ export function runAllTests() {
     const normalHtml = `<!doctype html><html><head><title>iPhone 17 - KurPirkt.lv</title></head><body><form id="headsearchform"><input id="q"></form><div class="main_container"></div></body></html>`;
     const normalDoc = new DOMParser().parseFromString(normalHtml, 'text/html');
     assert(isChallengeDocument(normalDoc) === false, 'Normal site page must NOT trigger challenge guard');
+  });
+
+  test('4-layer accessory detector catches all real iPhone 18 accessories without false positives on real phones/specs', () => {
+    const realProducts = [
+      makeItem('Mobilais telefons Apple iPhone 18 Pro MJRT4HX/A, 256 GB, glacier krās', { category: 'Mobilie telefoni un aksesuāri > Viedtālruņi > Apple' }),
+      makeItem('Apple iPhone 18 Pro Max, 2 TB, sudraba - Viedtālruņis, MJY34HX/A', { category: 'Mobilie telefoni « Komunikācijas' }),
+      makeItem('Apple iPhone 18 Pro 12GB RAM 256GB Glacier EU', { category: '' }),
+      makeItem('Samsung Galaxy S24 5G, 8/256GB, Black (SM-S921B)', { category: 'Viedtālruņi' }),
+      makeItem('Kingston FURY Beast 16GB(2x8GB)/DDR5/6000MHz/CL36', { category: 'Operatīvā atmiņa (RAM)' }),
+    ];
+    for (const p of realProducts) {
+      assert(!isLikelyAccessory(p, 'iphone 18'), `False positive on real product: ${p.title}`);
+    }
+
+    const realAccessories = [
+      makeItem('TFO Rūdīts 2,5D stikls iPhone 16 Pro / 17 / 17 Pro / 18 / 18 Pro'),
+      makeItem('Tech-Protect Basicmag Magsafe iPhone 17 Pro / 18 Pro matte light blue'),
+      makeItem('TECH-PROTECT MAGPEAK MAGSAFE CC IPHONE 17 PRO MAX / 18 PRO MA'),
+      makeItem('Tech-Protect Magmat Magsafe CC do iPhone 17 Pro Max / 18 Pro Max light blue/clear'),
+      makeItem('Crong Privacy 3D Armour Glass iPhone 18 Pro Max'),
+      makeItem('Arc Pulse - titanový ochranný rám na iPhone 18 Pro, onyxově černý'),
+      makeItem('Aizsargvāciņš Arc Pulse Titanium iPhone 18 Pro Onyx Black'),
+      makeItem('Apple iPhone 18 Pro OLED displejs ar skārienjūtīgo paneli ServicePack'),
+      makeItem('Random Brand Item iPhone 18', { category: 'Vāciņi « Aksesuāri « Telefoni' }),
+    ];
+    for (const a of realAccessories) {
+      assert(isLikelyAccessory(a, 'iphone 18'), `Missed real accessory: ${a.title}`);
+    }
+
+    // Safety: if user explicitly searches "tech-protect", do NOT hide Tech-Protect items!
+    assert(
+      !isLikelyAccessory(makeItem('Tech-Protect Basicmag Magsafe iPhone 18 Pro matte blue'), 'tech-protect iphone 18'),
+      'Explicitly searched accessory brand must NOT be hidden'
+    );
+
+    // Custom user stopword/brand works cleanly through applyPipeline
+    const customItem = makeItem('UltraSlim XYZMag iPhone 18 Pro Clear', { price: 14 });
+    const res = applyPipeline([customItem], {
+      baseQuery: 'iphone 18',
+      hideAccessories: true,
+      blacklistedShops: [],
+      accessoryStopwords: ['ultraslim'],
+      accessoryBrands: [],
+    });
+    assert(res.items.length === 0, 'Custom user stopword should filter out item');
   });
 
   const passed = results.filter((r) => r.pass).length;

@@ -1,10 +1,88 @@
 // Filtering, relevance scoring, deduplication, shop limits, and price histogram calculation
 
-import { ACCESSORY_STOPWORDS } from './constants.js';
+import {
+  ACCESSORY_BRANDS,
+  ACCESSORY_CATEGORY_LEAVES,
+  ACCESSORY_STOPWORDS,
+} from './constants.js';
 import { evaluateQuery, parseQuery } from './queryParser.js';
 import { buildSearchIndex, stripDiacritics } from './tokenizer.js';
 
-const NORMALIZED_STOPWORDS = ACCESSORY_STOPWORDS.map((w) => stripDiacritics(w));
+function compilePatterns(list) {
+  return (list || [])
+    .map((raw) => stripDiacritics(String(raw || '').trim()))
+    .filter(Boolean)
+    .map((p) => {
+      if (p.endsWith('*') && p.length > 2) {
+        return { kind: 'prefix', value: p.slice(0, -1) };
+      }
+      if (p.includes(' ') || p.includes('-')) {
+        return { kind: 'phrase', value: p.replace(/-/g, ' ').replace(/\s+/g, ' ').trim(), raw: p };
+      }
+      return { kind: 'token', value: p };
+    });
+}
+
+const DEFAULT_STOPWORD_PATTERNS = compilePatterns(ACCESSORY_STOPWORDS);
+const DEFAULT_BRAND_PATTERNS = compilePatterns(ACCESSORY_BRANDS);
+const CATEGORY_LEAF_PATTERNS = compilePatterns(ACCESSORY_CATEGORY_LEAVES);
+
+function matchPatternsInIndex(patterns, tokens, phraseText, qNorm) {
+  const padded = ` ${phraseText} `;
+  for (const pat of patterns) {
+    // Never block if user explicitly searched for this term/brand
+    if (qNorm && (qNorm.includes(pat.value) || (pat.raw && qNorm.includes(pat.raw)))) continue;
+    if (pat.kind === 'phrase') {
+      if (padded.includes(` ${pat.value} `) || (pat.raw && padded.includes(` ${pat.raw} `))) {
+        return true;
+      }
+    } else if (pat.kind === 'prefix') {
+      for (const t of tokens) {
+        if (t.startsWith(pat.value)) return true;
+      }
+    } else {
+      if (tokens.has(pat.value)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extract only the most specific (leaf) segment of a category breadcrumb:
+ * - Salidzini.lv uses reversed breadcrumbs with `«`: "Vāciņi « Aksesuāri « Telefoni" -> leaf is FIRST ("Vāciņi")
+ * - KurPirkt.lv uses forward breadcrumbs with `>`: "Telefoni un aksesuāri > Viedtālruņi > Apple" -> leaf is LAST ("Apple")
+ */
+function getCategoryLeaf(category) {
+  if (!category) return '';
+  if (category.includes('«')) {
+    return category.split('«')[0].trim();
+  }
+  if (category.includes('>')) {
+    const parts = category.split('>').map((s) => s.trim()).filter(Boolean);
+    return parts[parts.length - 1] || '';
+  }
+  return category.trim();
+}
+
+/**
+ * Check if title uses an explicit compatibility preposition right before a search keyword:
+ * e.g. "Case for iPhone 18", "Magmat do iPhone 18", "rám na iPhone 18", "stikls priekš iPhone 18".
+ */
+function hasCompatibilityPreposition(phraseText, queryContext) {
+  const qWords = stripDiacritics(queryContext || '')
+    .replace(/[^a-zа-я0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !/^\d+$/.test(w));
+  if (qWords.length === 0) return false;
+
+  const escaped = qWords
+    .slice(0, 4)
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  const re = new RegExp(`\\b(?:for|prieks|do|na|fur|для|skirtas)\\s+(?:apple\\s+|samsung\\s+|xiaomi\\s+)?(?:${escaped})\\b`);
+  return re.test(phraseText);
+}
 
 export function indexItem(item) {
   if (!item._index) {
@@ -23,24 +101,42 @@ export function getEffectivePrice(item, includeDelivery) {
   return item.price;
 }
 
-export function isLikelyAccessory(item, queryContext = '') {
-  // Don't filter out accessories if the user explicitly searched for an accessory word!
-  const qNorm = stripDiacritics(queryContext);
-  const titleNorm = item._index ? item._index.phraseText : stripDiacritics(item.title || '');
-  const catNorm = stripDiacritics(item.category || '');
-  const catTokens = new Set(catNorm.replace(/[^a-zа-я0-9]+/g, ' ').trim().split(/\s+/).filter(Boolean));
-  const combined = ` ${titleNorm} ${catNorm} `;
+export function isLikelyAccessory(item, queryContext = '', options = null) {
+  const idx = indexItem(item)._index;
+  const qNorm = stripDiacritics(queryContext).replace(/-/g, ' ');
+  const titlePhrase = idx.phraseText.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
 
-  for (const sw of NORMALIZED_STOPWORDS) {
-    if (qNorm && qNorm.includes(sw)) continue;
-    if (sw.includes(' ')) {
-      if (combined.includes(` ${sw} `)) return true;
-    } else if (item._index?.tokens?.has(sw)) {
-      return true;
-    } else if (catTokens.has(sw)) {
-      return true;
+  const stopPatterns = options?._stopPatterns || DEFAULT_STOPWORD_PATTERNS;
+  const brandPatterns = options?._brandPatterns || DEFAULT_BRAND_PATTERNS;
+  const checkPrepositions = options?.accessoryCheckPrepositions !== false;
+  const checkCategory = options?.accessoryCheckCategory !== false;
+
+  // 1. Multilingual stop-words & prefixes (customizable)
+  if (matchPatternsInIndex(stopPatterns, idx.tokens, titlePhrase, qNorm)) {
+    return true;
+  }
+
+  // 2. Pure accessory-only brands (customizable)
+  if (matchPatternsInIndex(brandPatterns, idx.tokens, titlePhrase, qNorm)) {
+    return true;
+  }
+
+  // 3. Explicit compatibility prepositions before searched product ("for/priekš/do/na/для iPhone")
+  if (checkPrepositions && hasCompatibilityPreposition(titlePhrase, queryContext)) {
+    return true;
+  }
+
+  // 4. Most-specific category leaf check (never fooled by root "Mobilie telefoni un aksesuāri")
+  if (checkCategory && item.category) {
+    const leaf = stripDiacritics(getCategoryLeaf(item.category));
+    if (leaf) {
+      const leafTokens = new Set(leaf.replace(/[^a-zа-я0-9]+/g, ' ').trim().split(/\s+/).filter(Boolean));
+      if (matchPatternsInIndex(CATEGORY_LEAF_PATTERNS, leafTokens, leaf, qNorm)) {
+        return true;
+      }
     }
   }
+
   return false;
 }
 
@@ -67,8 +163,19 @@ export function applyPipeline(rawItems, state) {
     trustedShops = [],
     sessionHiddenShops = [],
     sessionOnlyShops = [],
+    accessoryStopwords = null,
+    accessoryBrands = null,
+    accessoryCheckPrepositions = true,
+    accessoryCheckCategory = true,
     sortBy = 'price_asc',
   } = state;
+
+  const accessoryOptions = {
+    _stopPatterns: Array.isArray(accessoryStopwords) ? compilePatterns(accessoryStopwords) : DEFAULT_STOPWORD_PATTERNS,
+    _brandPatterns: Array.isArray(accessoryBrands) ? compilePatterns(accessoryBrands) : DEFAULT_BRAND_PATTERNS,
+    accessoryCheckPrepositions,
+    accessoryCheckCategory,
+  };
 
   const parsedLocal = parseQuery(localQuery);
   const parsedBase = parseQuery(baseQuery);
@@ -104,7 +211,7 @@ export function applyPipeline(rawItems, state) {
       usedCount++;
       continue;
     }
-    if (hideAccessories && isLikelyAccessory(item, `${baseQuery} ${localQuery}`)) {
+    if (hideAccessories && isLikelyAccessory(item, `${baseQuery} ${localQuery}`, accessoryOptions)) {
       accessoryCount++;
       continue;
     }

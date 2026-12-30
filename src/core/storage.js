@@ -107,20 +107,45 @@ function resolveBackend() {
 
 export function mergeSettings(loaded) {
   if (!loaded || typeof loaded !== 'object') {
-    return { ...DEFAULT_SETTINGS, blacklistedShops: [...DEFAULT_SETTINGS.blacklistedShops], trustedShops: [...DEFAULT_SETTINGS.trustedShops], pinnedItems: [], savedSearches: [] };
+    return {
+      ...DEFAULT_SETTINGS,
+      blacklistedShops: [...DEFAULT_SETTINGS.blacklistedShops],
+      trustedShops: [...DEFAULT_SETTINGS.trustedShops],
+      accessoryStopwords: [...DEFAULT_SETTINGS.accessoryStopwords],
+      accessoryBrands: [...DEFAULT_SETTINGS.accessoryBrands],
+      pinnedItems: [],
+      savedSearches: [],
+    };
   }
+  const cleanList = (arr, fallback) =>
+    Array.isArray(arr)
+      ? [...new Set(arr.map((s) => String(s).toLowerCase().trim()).filter(Boolean))]
+      : [...fallback];
   return {
     ...DEFAULT_SETTINGS,
     ...loaded,
-    blacklistedShops: Array.isArray(loaded.blacklistedShops)
-      ? [...new Set(loaded.blacklistedShops.map((s) => String(s).toLowerCase().trim()).filter(Boolean))]
-      : [...DEFAULT_SETTINGS.blacklistedShops],
-    whitelistedShops: Array.isArray(loaded.whitelistedShops)
-      ? [...new Set(loaded.whitelistedShops.map((s) => String(s).toLowerCase().trim()).filter(Boolean))]
-      : [],
-    trustedShops: Array.isArray(loaded.trustedShops) && loaded.trustedShops.length > 0
-      ? [...new Set(loaded.trustedShops.map((s) => String(s).toLowerCase().trim()).filter(Boolean))]
-      : [...DEFAULT_SETTINGS.trustedShops],
+    blacklistedShops: cleanList(loaded.blacklistedShops, DEFAULT_SETTINGS.blacklistedShops),
+    whitelistedShops: cleanList(loaded.whitelistedShops, []),
+    trustedShops:
+      Array.isArray(loaded.trustedShops) && loaded.trustedShops.length > 0
+        ? cleanList(loaded.trustedShops, DEFAULT_SETTINGS.trustedShops)
+        : [...DEFAULT_SETTINGS.trustedShops],
+    accessoryStopwords:
+      Array.isArray(loaded.accessoryStopwords)
+        ? cleanList(loaded.accessoryStopwords, DEFAULT_SETTINGS.accessoryStopwords)
+        : [...DEFAULT_SETTINGS.accessoryStopwords],
+    accessoryBrands:
+      Array.isArray(loaded.accessoryBrands)
+        ? cleanList(loaded.accessoryBrands, DEFAULT_SETTINGS.accessoryBrands)
+        : [...DEFAULT_SETTINGS.accessoryBrands],
+    accessoryCheckPrepositions:
+      typeof loaded.accessoryCheckPrepositions === 'boolean'
+        ? loaded.accessoryCheckPrepositions
+        : DEFAULT_SETTINGS.accessoryCheckPrepositions,
+    accessoryCheckCategory:
+      typeof loaded.accessoryCheckCategory === 'boolean'
+        ? loaded.accessoryCheckCategory
+        : DEFAULT_SETTINGS.accessoryCheckCategory,
     pinnedItems: Array.isArray(loaded.pinnedItems) ? loaded.pinnedItems.slice(0, 50) : [],
     savedSearches: Array.isArray(loaded.savedSearches) ? loaded.savedSearches.slice(0, 30) : [],
   };

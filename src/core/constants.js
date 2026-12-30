@@ -1,6 +1,6 @@
 // Default settings, presets, accessory stop-words, and constants
 
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.0.3';
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';
 
@@ -38,22 +38,43 @@ export const TRUSTED_LV_SHOPS = [
   'ff.lv',
 ];
 
-// Multilingual accessory / junk stop-words (LV / EN / RU)
+// Multilingual accessory / spare-part / insurance stop-words (LV / EN / RU / PL / LT / CZ / DE)
+// Trailing "*" means prefix match on normalized tokens (e.g. "aizsarg*" -> aizsargvāciņš, aizsargstikls, aizsargplēve).
 export const ACCESSORY_STOPWORDS = [
   // Latvian
-  'vacins', 'macins', 'aizsargstikls', 'stikls', 'stiklins', 'pleve',
-  'aizsargpleve', 'kabelis', 'vads', 'ladetajs', 'adapteris', 'turetajs',
-  'siksna', 'siksnina', 'rezerves', 'detala', 'korpuss', 'akumulators',
-  'baterija', 'uzlime', 'soma', 'futlaris', 'apvalks', 'stativs',
+  'aizsarg*', 'vacin*', 'macin*', 'stikl*', 'plev*', 'kabel*', 'vads',
+  'ladetaj*', 'adapter*', 'turetaj*', 'siksn*', 'rezerves', 'detala',
+  'akumulators', 'baterija', 'uzlim*', 'futlar*', 'apvalk*', 'stativ*',
+  'apdrosinas*', 'rudits', 'ekrana', 'lecu', 'vaci*',
   // English
   'case', 'cover', 'bumper', 'folio', 'sleeve', 'pouch', 'holster',
-  'tempered glass', 'screen protector', 'film', 'cable', 'charger',
-  'adapter', 'dock', 'stand', 'holder', 'mount', 'strap', 'band',
-  'replacement', 'spare part', 'sticker', 'skin', 'silicone', 'leather case',
-  'protective', 'glass', 'bag',
+  'tempered', 'screen protector', 'protector', 'film', 'hydrogel', 'cable',
+  'charger', 'adapter', 'dock', 'stand', 'holder', 'mount', 'strap', 'band',
+  'replacement', 'spare part', 'servicepack', 'sticker', 'skin', 'silicone',
+  'protective', 'glass', 'lanyard', 'wristband', '9h', '2.5d', '3d glass',
   // Russian
-  'чехол', 'стекло', 'пленка', 'плёнка', 'кабель', 'зарядка', 'зарядное',
-  'ремешок', 'держатель', 'накладка', 'бампер', 'запчасть', 'наклейка',
+  'чехол', 'стекло', 'пленк*', 'кабель', 'зарядк*', 'зарядное',
+  'ремеш*', 'держател*', 'накладк*', 'бампер', 'запчаст*', 'наклейк*',
+  'гидрогел*', 'бронестекл*',
+  // Polish / Lithuanian / Czech / German (common in LV wholesale feeds)
+  'etui', 'szklo', 'obudowa', 'folia', 'dekl*', 'stikliuk*',
+  'pouzdro', 'ochrann*', 'kryt', 'hulle', 'handyhulle', 'panzerglas', 'schutzfolie',
+];
+
+// Brands that exclusively make cases, screen protectors, and device accessories
+export const ACCESSORY_BRANDS = [
+  'tech-protect', 'spigen', 'ringke', 'nillkin', 'crong', 'panzerglass',
+  '3mk', 'esr', 'otterbox', 'uag', 'urban armor gear', 'pitaka', 'dux ducis',
+  'wozinsky', 'forcell', 'tfo', 'bizon', 'arc pulse', 'torras', 'supcase',
+  'mous', 'burga', 'casetify', 'rhinoshield', 'dbrand', 'moft', 'kwmobile',
+  'elago', 'catalyst', 'speck', 'benks', 'imoshion', 'roar', 'fixed',
+];
+
+// Category leaf keywords that identify accessory / spare-part categories
+export const ACCESSORY_CATEGORY_LEAVES = [
+  'aksesuar*', 'vacin*', 'macin*', 'stikl*', 'plev*', 'kabel*', 'ladetaj*',
+  'turetaj*', 'siksn*', 'rezerves', 'detal*', 'apvalk*', 'futlar*',
+  'cases', 'covers', 'protectors', 'cables', 'chargers', 'accessories',
 ];
 
 export const DEFAULT_SETTINGS = {
@@ -76,6 +97,10 @@ export const DEFAULT_SETTINGS = {
   blacklistedShops: ['joom.com', 'anete.lv'],
   whitelistedShops: [], // empty = disabled unless onlyTrustedShops or custom whitelist active
   trustedShops: [...TRUSTED_LV_SHOPS],
+  accessoryStopwords: [...ACCESSORY_STOPWORDS],
+  accessoryBrands: [...ACCESSORY_BRANDS],
+  accessoryCheckPrepositions: true,
+  accessoryCheckCategory: true,
   pinnedItems: [], // compare / saved items
   savedSearches: [],
 };

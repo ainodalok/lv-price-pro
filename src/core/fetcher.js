@@ -72,8 +72,12 @@ export class PageLoader {
     const doc = parser.parseFromString(html, 'text/html');
 
     if (isChallengeResponse(res, doc)) {
+      const xfo = (res.headers?.get?.('x-frame-options') || '').toLowerCase();
+      const csp = (res.headers?.get?.('content-security-policy') || '').toLowerCase();
+      const frameBlocked = xfo.includes('deny') || /frame-ancestors\s+[^;]*'none'/i.test(csp);
       const err = new Error(`Проверка безопасности / лимит сайта (HTTP ${res.status})`);
       err.isChallenge = true;
+      err.frameBlocked = frameBlocked;
       err.status = res.status;
       err.url = res.url || url;
       throw err;
@@ -115,6 +119,7 @@ export class PageLoader {
       }
       this.lastError = {
         isChallenge: Boolean(err?.isChallenge),
+        frameBlocked: Boolean(err?.frameBlocked),
         isPageCap: false,
         status: err?.status || null,
         pageNum: 1,
@@ -150,11 +155,14 @@ export class PageLoader {
     let stoppedByError = false;
     let reachedEnd = false;
     let aborted = false;
+    let remainingPages = [];
 
     try {
-      for (const pageNum of toFetch) {
+      for (let i = 0; i < toFetch.length; i++) {
+        const pageNum = toFetch[i];
         if (ctrl.signal.aborted || this.requestId !== myReqId) {
           aborted = true;
+          remainingPages = toFetch.slice(i);
           break;
         }
         const url = this.adapter.buildPageUrl(pageNum, this.baseUrlObj);
@@ -164,15 +172,17 @@ export class PageLoader {
           const { doc, finalUrl } = await this.fetchHtml(url, ctrl.signal);
           if (ctrl.signal.aborted || this.requestId !== myReqId) {
             aborted = true;
+            remainingPages = toFetch.slice(i);
             break;
           }
           const parsed = this.adapter.parseDocument(doc, finalUrl);
 
-          const organicCount = (parsed.items || []).filter((i) => !i.isSponsored).length;
+          const organicCount = (parsed.items || []).filter((it) => !it.isSponsored).length;
           if (pageNum > 1 && organicCount === 0) {
             reachedEnd = true;
             this.lastError = {
               isChallenge: false,
+              frameBlocked: false,
               isPageCap: true,
               pageNum,
               url,
@@ -190,11 +200,14 @@ export class PageLoader {
         } catch (err) {
           if (err?.name === 'AbortError' || ctrl.signal.aborted || this.requestId !== myReqId) {
             aborted = true;
+            remainingPages = toFetch.slice(i);
             break;
           }
           stoppedByError = true;
+          remainingPages = toFetch.slice(i);
           this.lastError = {
             isChallenge: Boolean(err?.isChallenge),
+            frameBlocked: Boolean(err?.frameBlocked),
             isPageCap: false,
             status: err?.status || null,
             pageNum,
@@ -216,7 +229,7 @@ export class PageLoader {
       }
     }
 
-    return { stoppedByError, reachedEnd, aborted: aborted || ctrl.signal.aborted };
+    return { stoppedByError, reachedEnd, aborted: aborted || ctrl.signal.aborted, remainingPages };
   }
 
   /**
@@ -271,6 +284,7 @@ export class PageLoader {
           stoppedByError = true;
           this.lastError = {
             isChallenge: Boolean(err?.isChallenge),
+            frameBlocked: Boolean(err?.frameBlocked),
             status: err?.status || null,
             url: err?.url || url,
             message: String(err?.message || err),

@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # Chrome Web Store enforces a strict 132-char limit on manifest.json "description"
 EXTENSION_DESCRIPTION = (

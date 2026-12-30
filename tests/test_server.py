@@ -302,15 +302,73 @@ def make_kurpirkt_iphone18_page(page: int, p1: int) -> str:
 </html>"""
 
 
+def make_kurpirkt_cftest_page(page: int, total_pages: int = 10, frame_deny: bool = False) -> str:
+    extra_qs = "&amp;frame_deny=1" if frame_deny else ""
+    cards = []
+    for idx in range(1, 4):
+        pid = 90000 + page * 100 + idx
+        price = f"{100 + page * 10 + idx}.00"
+        title = f"Test Phone Page {page} Model #{idx} 256GB"
+        shop = ["Dateks.lv", "1a.lv", "220.lv"][idx - 1]
+        cards.append(f"""
+        <div class="precebloks" itemprop="offers" itemscope itemtype="http://schema.org/Offer">
+          <div class="oneproduct regularblock">
+            <a target="_blank" href="/out.php?pid={pid}&amp;sid=100&amp;q=cf+test">
+              <div class="title"><h2>{title}</h2></div>
+              <div class="path">Mobilie Telefoni</div>
+              <div class="image"><img src="{SVG_THUMB_PHONE}" class="resimg"></div>
+            </a>
+            <div class="shop">
+              <div class="name"><a href="veikals.php?shop={shop}"><span itemprop="seller">{shop}</span></a></div>
+              <div class="stock">Noliktavā: <span>5</span></div>
+              <div class="delivery"><a href="#deliv">Piegāde no: <span>2.50€</span></a></div>
+            </div>
+            <div class="price"><span itemprop="price">{price}</span> <span>€</span></div>
+          </div>
+        </div>""")
+    return f"""<!doctype html>
+<html lang="lv" data-lvpp-test-site="kurpirkt">
+<head><meta charset="utf-8"><title>CF Test Page {page} — KurPirkt Fixture</title></head>
+<body>
+  <form id="headsearchform" action="/cena.php" method="GET"><input id="q" class="headsearchfield" name="q" value="cf test"></form>
+  <div class="main_container">
+    <div id="head_resultcount">Atrastas: <span itemprop="offerCount">{total_pages * 3}</span> preces <b>3</b> veikalos</div>
+    {''.join(cards)}
+  </div>
+  <div class="paging"><a href="/cena.php?q=cf+test&amp;page=2{extra_qs}">2</a><font>1 - 30 , kopā: {total_pages * 3}</font><font>({total_pages} lapas)</font></div>
+  <script src="/dist/chromium/content.js"></script>
+</body>
+</html>"""
+
+
+CF_CHALLENGE_HTML = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Just a moment...</title></head>
+<body style="font-family:sans-serif;padding:24px;background:#111;color:#fff;">
+  <div id="challenge-stage">
+    <h2>Simulated Security Verification</h2>
+    <p>Verify you are human to continue loading results.</p>
+    <button id="lvpp-test-verify-btn" type="button" style="padding:12px 20px;font-size:16px;cursor:pointer;"
+      onclick="document.cookie='lvpp_test_cf_passed=1; path=/'; location.reload();">
+      I am human (Verify)
+    </button>
+  </div>
+</body>
+</html>"""
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def send_text(self, content: str, content_type: str):
+    def send_text(self, content: str, content_type: str, status: int = 200, extra_headers=None):
         data = content.encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -318,6 +376,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
+        if parsed.path == "/reset-cf":
+            return self.send_text("OK", "text/plain", extra_headers={"Set-Cookie": "lvpp_test_cf_passed=0; Max-Age=0; path=/"})
+        if parsed.path == "/pass-cf":
+            return self.send_text("OK", "text/plain", extra_headers={"Set-Cookie": "lvpp_test_cf_passed=1; path=/"})
         if parsed.path == "/tests/unit_tests.html":
             return self.send_text(UNIT_HTML, "text/html")
         if parsed.path == "/tests/unit_tests_bundle.js":
@@ -338,6 +400,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             page = int(qs.get("page", ["1"])[0])
             q = (qs.get("q", [""])[0] or "").lower()
             p1 = int(qs.get("p1", ["0"])[0] or "0")
+            if "cf test" in q:
+                frame_deny = qs.get("frame_deny", ["0"])[0] == "1"
+                cookie_hdr = self.headers.get("Cookie", "")
+                cf_passed = "lvpp_test_cf_passed=1" in cookie_hdr
+                if page == 6 and not cf_passed:
+                    hdrs = {"X-Frame-Options": "DENY"} if frame_deny else {"X-Frame-Options": "SAMEORIGIN"}
+                    return self.send_text(CF_CHALLENGE_HTML, "text/html", status=403, extra_headers=hdrs)
+                return self.send_text(make_kurpirkt_cftest_page(page, total_pages=10, frame_deny=frame_deny), "text/html")
             if "iphone 18" in q:
                 return self.send_text(make_kurpirkt_iphone18_page(page, p1), "text/html")
             return self.send_text(make_kurpirkt_page(page), "text/html")

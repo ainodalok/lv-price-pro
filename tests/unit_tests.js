@@ -285,6 +285,9 @@ export function runAllTests() {
 
     const realAccessories = [
       makeItem('TFO Rūdīts 2,5D stikls iPhone 16 Pro / 17 / 17 Pro / 18 / 18 Pro'),
+      makeItem('Etteri rūdītais stikls 9D iPhone 16 Pro / 17 / 17 Pro / 18 / 18 Pro 6,3"'),
+      makeItem('Etteri rūdītais stikls 9D iPhone 16 Pro Max / 17 Pro Max / 18 Pro Max 6,9"'),
+      makeItem('SCREENOR SMART IPHONE 18 PRO / 17 PRO'),
       makeItem('Tech-Protect Basicmag Magsafe iPhone 17 Pro / 18 Pro matte light blue'),
       makeItem('TECH-PROTECT MAGPEAK MAGSAFE CC IPHONE 17 PRO MAX / 18 PRO MA'),
       makeItem('Tech-Protect Magmat Magsafe CC do iPhone 17 Pro Max / 18 Pro Max light blue/clear'),
@@ -298,6 +301,45 @@ export function runAllTests() {
     for (const a of realAccessories) {
       assert(isLikelyAccessory(a, 'iphone 18'), `Missed real accessory: ${a.title}`);
     }
+
+    // Searching "stikla tējkanna" must auto-exempt stikl* so glass kettles are NOT hidden!
+    assert(
+      !isLikelyAccessory(makeItem('Philips Elektriskā stikla tējkanna 1.7L'), 'stikla tējkanna'),
+      'Explicit search for "stikla" must auto-exempt stikl* prefix'
+    );
+
+    // Custom editable prepositions & category leaves (Layer 3 & Layer 4)
+    assert(
+      isLikelyAccessory(makeItem('Ultra Dock compatible iPhone 18'), 'iphone 18', { accessoryPrepositions: ['compatible'] }),
+      'Custom preposition "compatible" must catch item'
+    );
+    assert(
+      !isLikelyAccessory(makeItem('Random item priekš iPhone 18'), 'iphone 18', { accessoryPrepositions: ['for'] }),
+      'Removing "priekš" from custom prepositions must stop matching it'
+    );
+    assert(
+      isLikelyAccessory(makeItem('Mystery Box iPhone 18', { category: 'Telefoni > Dāvanas un sīkumi' }), 'iphone 18', { accessoryCategories: ['davanas*'] }),
+      'Custom leaf category pattern "davanas*" must catch item'
+    );
+
+    // v1.1 -> v1.2 migration merges new stopwords/brands without dropping user custom words
+    const migrated = mergeSettings({
+      rulesVersion: 1,
+      accessoryStopwords: ['customword', 'vacin*'],
+      accessoryBrands: ['custombrand'],
+    });
+    assert(migrated.accessoryStopwords.includes('stikl*'), 'v1.2 migration must add stikl*');
+    assert(migrated.accessoryStopwords.includes('customword'), 'v1.2 migration must preserve existing words');
+    assert(migrated.accessoryBrands.includes('etteri') && migrated.accessoryBrands.includes('screenor'), 'v1.2 migration must add etteri & screenor');
+    assert(migrated.accessoryPrepositions.includes('priekš') && migrated.accessoryCategories.includes('vacin*'), 'v1.2 migration populates prepositions & categories');
+
+    // Explicit user customization (accessoryRulesCustom: true) is NEVER overwritten
+    const customKept = mergeSettings({
+      rulesVersion: 1,
+      accessoryRulesCustom: true,
+      accessoryStopwords: ['onlythis'],
+    });
+    assert(customKept.accessoryStopwords.length === 1 && customKept.accessoryStopwords[0] === 'onlythis', 'Custom rules must not be overwritten');
 
     // Negated "-stikls" must NOT disable the accessory rule!
     assert(

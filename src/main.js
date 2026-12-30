@@ -11,6 +11,8 @@ let isMounted = false;
 
 function tryMount() {
   if (isMounted) return;
+  // Never mount inside our own same-origin security-check iframe or third-party frames
+  if (window.top !== window.self) return;
   if (isChallengeDocument(document)) return;
 
   const adapter = detectAdapter(window.location.hostname);

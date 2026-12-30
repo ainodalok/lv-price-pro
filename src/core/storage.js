@@ -6,7 +6,10 @@
 
 import {
   DEFAULT_SETTINGS,
+  RULES_VERSION,
   STORAGE_KEY,
+  V2_ADDED_BRANDS,
+  V2_ADDED_STOPWORDS,
   VALID_PER_PAGE,
   VALID_SORT_MODES,
   VALID_THEMES,
@@ -237,6 +240,20 @@ export function mergeSettings(loaded) {
   const maxPerShopNum = Number(src.maxPerShop);
   const minRatingNum = Number(src.minRating);
 
+  const savedRulesVer = Number.isFinite(Number(src.rulesVersion)) ? Number(src.rulesVersion) : 1;
+  const isCustomRules = boolOr(src.accessoryRulesCustom, false);
+  let accStopwords = cleanStringList(src.accessoryStopwords, DEFAULT_SETTINGS.accessoryStopwords, 300, 80);
+  let accBrands = cleanStringList(src.accessoryBrands, DEFAULT_SETTINGS.accessoryBrands, 250, 80);
+  const accPreps = cleanStringList(src.accessoryPrepositions, DEFAULT_SETTINGS.accessoryPrepositions, 80, 40);
+  const accCats = cleanStringList(src.accessoryCategories, DEFAULT_SETTINGS.accessoryCategories, 150, 80);
+
+  // Seamless one-time migration from v1.0/v1.1: append newly added v1.2 stopwords & brands
+  // without discarding any custom words the user previously saved.
+  if (savedRulesVer < RULES_VERSION && !isCustomRules) {
+    accStopwords = cleanStringList([...accStopwords, ...V2_ADDED_STOPWORDS], DEFAULT_SETTINGS.accessoryStopwords, 300, 80);
+    accBrands = cleanStringList([...accBrands, ...V2_ADDED_BRANDS], DEFAULT_SETTINGS.accessoryBrands, 250, 80);
+  }
+
   return {
     enabled: boolOr(src.enabled, DEFAULT_SETTINGS.enabled),
     theme: VALID_THEMES.includes(src.theme) ? src.theme : DEFAULT_SETTINGS.theme,
@@ -268,8 +285,12 @@ export function mergeSettings(loaded) {
       Array.isArray(src.trustedShops) && src.trustedShops.length > 0
         ? cleanStringList(src.trustedShops, DEFAULT_SETTINGS.trustedShops, 200, 100)
         : [...DEFAULT_SETTINGS.trustedShops],
-    accessoryStopwords: cleanStringList(src.accessoryStopwords, DEFAULT_SETTINGS.accessoryStopwords, 300, 80),
-    accessoryBrands: cleanStringList(src.accessoryBrands, DEFAULT_SETTINGS.accessoryBrands, 200, 80),
+    rulesVersion: RULES_VERSION,
+    accessoryRulesCustom: isCustomRules,
+    accessoryStopwords: accStopwords,
+    accessoryBrands: accBrands,
+    accessoryPrepositions: accPreps,
+    accessoryCategories: accCats,
     accessoryCheckPrepositions: boolOr(src.accessoryCheckPrepositions, DEFAULT_SETTINGS.accessoryCheckPrepositions),
     accessoryCheckCategory: boolOr(src.accessoryCheckCategory, DEFAULT_SETTINGS.accessoryCheckCategory),
     pinnedItems: sanitizePinnedItems(src.pinnedItems),

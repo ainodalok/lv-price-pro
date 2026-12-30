@@ -6,6 +6,7 @@
 import {
   ACCESSORY_BRANDS,
   ACCESSORY_CATEGORY_LEAVES,
+  ACCESSORY_PREPOSITIONS,
   ACCESSORY_STOPWORDS,
 } from './constants.js';
 import { evaluateQuery, extractUpstreamQuery, parseQuery } from './queryParser.js';
@@ -28,23 +29,36 @@ function compilePatterns(list) {
 
 const DEFAULT_STOPWORD_PATTERNS = compilePatterns(ACCESSORY_STOPWORDS);
 const DEFAULT_BRAND_PATTERNS = compilePatterns(ACCESSORY_BRANDS);
-const CATEGORY_LEAF_PATTERNS = compilePatterns(ACCESSORY_CATEGORY_LEAVES);
+const DEFAULT_CATEGORY_PATTERNS = compilePatterns(ACCESSORY_CATEGORY_LEAVES);
 
 // Memoize compiled user pattern lists across renders/keystrokes
 let cachedStopKey = null;
 let cachedStopPatterns = DEFAULT_STOPWORD_PATTERNS;
 let cachedBrandKey = null;
 let cachedBrandPatterns = DEFAULT_BRAND_PATTERNS;
+let cachedCatKey = null;
+let cachedCatPatterns = DEFAULT_CATEGORY_PATTERNS;
 
-function getMemoizedPatterns(list, isBrand) {
-  if (!Array.isArray(list)) return isBrand ? DEFAULT_BRAND_PATTERNS : DEFAULT_STOPWORD_PATTERNS;
+function getMemoizedPatterns(list, kind) {
+  if (!Array.isArray(list)) {
+    if (kind === 'brand') return DEFAULT_BRAND_PATTERNS;
+    if (kind === 'category') return DEFAULT_CATEGORY_PATTERNS;
+    return DEFAULT_STOPWORD_PATTERNS;
+  }
   const key = list.join('\u0001');
-  if (isBrand) {
+  if (kind === 'brand') {
     if (key !== cachedBrandKey) {
       cachedBrandKey = key;
       cachedBrandPatterns = compilePatterns(list);
     }
     return cachedBrandPatterns;
+  }
+  if (kind === 'category') {
+    if (key !== cachedCatKey) {
+      cachedCatKey = key;
+      cachedCatPatterns = compilePatterns(list);
+    }
+    return cachedCatPatterns;
   }
   if (key !== cachedStopKey) {
     cachedStopKey = key;
@@ -132,17 +146,32 @@ function getCategoryLeaf(category) {
 /**
  * Compile a single lookbehind-free, Cyrillic-safe compatibility preposition RegExp once per pipeline.
  */
-function buildCompatibilityRegex(qTokens) {
+function buildCompatibilityRegex(qTokens, prepositionsList = null) {
   const words = [...qTokens].filter(
     (w) => w.length >= 3 && !/^\d+$/.test(w) && !GENERIC_PREPOSITION_TARGETS.has(w)
   );
   if (words.length === 0) return null;
-  const escaped = words
+
+  const rawPreps = Array.isArray(prepositionsList) ? prepositionsList : ACCESSORY_PREPOSITIONS;
+  const cleanPreps = [
+    ...new Set(
+      rawPreps
+        .map((p) => stripDiacritics(String(p || '').trim()).replace(/[^a-zа-я0-9\s-]/g, '').replace(/\s+/g, ' ').trim())
+        .filter((p) => p.length >= 2)
+    ),
+  ];
+  if (cleanPreps.length === 0) return null;
+
+  const escapedPreps = cleanPreps
+    .slice(0, 40)
+    .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  const escapedWords = words
     .slice(0, 5)
     .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
     .join('|');
   return new RegExp(
-    `(?:^|[^a-zа-я0-9])(?:for|prieks|do|na|fur|для|skirtas)\\s+(?:apple\\s+|samsung\\s+|xiaomi\\s+|google\\s+|oneplus\\s+)?(?:${escaped})(?=$|[^a-zа-я0-9])`
+    `(?:^|[^a-zа-я0-9])(?:${escapedPreps})\\s+(?:apple\\s+|samsung\\s+|xiaomi\\s+|google\\s+|oneplus\\s+)?(?:${escapedWords})(?=$|[^a-zа-я0-9])`
   );
 }
 
@@ -180,11 +209,15 @@ function buildAccessoryContext(queryContext, options = null) {
   return {
     qTokens: tokens,
     qNormPadded: ` ${norm} `,
-    stopPatterns: options?._stopPatterns || getMemoizedPatterns(options?.accessoryStopwords, false),
-    brandPatterns: options?._brandPatterns || getMemoizedPatterns(options?.accessoryBrands, true),
+    stopPatterns: options?._stopPatterns || getMemoizedPatterns(options?.accessoryStopwords, 'stop'),
+    brandPatterns: options?._brandPatterns || getMemoizedPatterns(options?.accessoryBrands, 'brand'),
+    categoryPatterns: options?._categoryPatterns || getMemoizedPatterns(options?.accessoryCategories, 'category'),
     checkPrepositions: options?.accessoryCheckPrepositions !== false,
     checkCategory: options?.accessoryCheckCategory !== false,
-    compatRegex: options?.accessoryCheckPrepositions === false ? null : buildCompatibilityRegex(tokens),
+    compatRegex:
+      options?.accessoryCheckPrepositions === false
+        ? null
+        : buildCompatibilityRegex(tokens, options?.accessoryPrepositions),
   };
 }
 
@@ -212,9 +245,9 @@ export function isLikelyAccessory(item, queryContext = '', options = null) {
     return true;
   }
 
-  // 4. Most-specific category leaf check
+  // 4. Most-specific category leaf check (customizable)
   if (ctx.checkCategory && indexed._catLeafTokens) {
-    if (matchPatternsInIndex(CATEGORY_LEAF_PATTERNS, indexed._catLeafTokens, indexed._catLeafPadded, ctx.qTokens, ctx.qNormPadded)) {
+    if (matchPatternsInIndex(ctx.categoryPatterns, indexed._catLeafTokens, indexed._catLeafPadded, ctx.qTokens, ctx.qNormPadded)) {
       return true;
     }
   }
@@ -245,6 +278,8 @@ export function applyPipeline(rawItems, state) {
     sessionOnlyShops = [],
     accessoryStopwords = null,
     accessoryBrands = null,
+    accessoryPrepositions = null,
+    accessoryCategories = null,
     accessoryCheckPrepositions = true,
     accessoryCheckCategory = true,
     sortBy = 'price_asc',
@@ -266,6 +301,8 @@ export function applyPipeline(rawItems, state) {
         _compiledCtx: buildAccessoryContext(`${baseQuery} ${localQuery}`, {
           accessoryStopwords,
           accessoryBrands,
+          accessoryPrepositions,
+          accessoryCategories,
           accessoryCheckPrepositions,
           accessoryCheckCategory,
         }),

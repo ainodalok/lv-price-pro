@@ -1394,6 +1394,45 @@ input[type="search"]::-webkit-search-cancel-button {
   resize: vertical;
   outline: none;
 }
+.lvpp-textarea.is-compact {
+  min-height: 54px;
+}
+
+/* ---------- Inline Cloudflare / Security Check Modal ---------- */
+.lvpp-cf-modal {
+  max-width: 720px;
+  height: min(86vh, 680px);
+}
+.lvpp-cf-body {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+}
+.lvpp-cf-iframe-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 300px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  overflow: hidden;
+}
+.lvpp-cf-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  display: block;
+}
+.lvpp-cf-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .lvpp-tag-list {
   display: flex;
   flex-wrap: wrap;
@@ -1688,6 +1727,13 @@ input[type="search"]::-webkit-search-cancel-button {
   }
   .lvpp-home-card {
     padding: 18px;
+  }
+  .lvpp-cf-modal {
+    height: 92vh;
+    max-height: 92vh;
+  }
+  .lvpp-cf-body {
+    padding: 10px;
   }
 }
 

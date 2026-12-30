@@ -5,6 +5,8 @@
 
 import {
   ACCESSORY_BRANDS,
+  ACCESSORY_CATEGORY_LEAVES,
+  ACCESSORY_PREPOSITIONS,
   ACCESSORY_STOPWORDS,
   DEFAULT_BLACKLIST_SUGGESTIONS,
   HASH_PREFIX,
@@ -13,6 +15,7 @@ import {
 import { PageLoader } from '../core/fetcher.js';
 import { applyPipeline } from '../core/filterEngine.js';
 import { extractMinPriceFromQuery, extractUpstreamQuery, parseQuery } from '../core/queryParser.js';
+import { isChallengeDocument } from '../core/safety.js';
 import {
   exportSettingsJson,
   loadSettings,
@@ -27,6 +30,59 @@ import { icon } from './icons.js';
 import { renderHistogramNode } from './priceHistogram.js';
 
 const HANDOFF_KEY = 'lvpp_pending_filter_v1';
+const CF_RESUME_KEY = 'lvpp_cf_resume_v1';
+
+function compactItemForSnapshot(it) {
+  return {
+    id: it.id,
+    source: it.source,
+    title: it.title,
+    url: it.url,
+    image: it.image,
+    shop: it.shop,
+    shopUrl: it.shopUrl,
+    price: it.price,
+    deliveryCost: it.deliveryCost,
+    deliveryText: it.deliveryText,
+    deliverySpeed: it.deliverySpeed,
+    stockText: it.stockText,
+    inStock: it.inStock,
+    category: it.category,
+    rating: it.rating,
+    reviewCount: it.reviewCount,
+    isRecommended: it.isRecommended,
+    isSponsored: it.isSponsored,
+    isUsed: it.isUsed,
+    skus: it.skus,
+  };
+}
+
+function consumeCfResumeSnapshot(siteId) {
+  try {
+    const raw = window.sessionStorage.getItem(CF_RESUME_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      window.sessionStorage.removeItem(CF_RESUME_KEY);
+      return null;
+    }
+    const age = Date.now() - Number(parsed.ts || 0);
+    if (age > 15 * 60 * 1000) {
+      window.sessionStorage.removeItem(CF_RESUME_KEY);
+      return null;
+    }
+    if (parsed.site !== siteId) return null;
+    window.sessionStorage.removeItem(CF_RESUME_KEY);
+    return parsed;
+  } catch {
+    try {
+      window.sessionStorage.removeItem(CF_RESUME_KEY);
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+}
 
 function fmtPrice(val) {
   if (val == null || !Number.isFinite(val)) return '—';
@@ -95,41 +151,117 @@ export class LvPriceProApp {
     this.urlObj = new URL(window.location.href);
     this.baseQuery = adapter.getCurrentQuery(document, this.urlObj);
     this.initialPageNum = adapter.getCurrentPageNumber(document, this.urlObj);
+    const landedPageNum = this.initialPageNum;
 
     this.rawItems = [];
     this.seenRawIds = new Set();
-    this.appendRawItems(initialParsed?.items || []);
 
-    this.totalUpstreamItems = initialParsed?.totalItems || this.rawItems.length;
-    this.totalUpstreamPages = Math.max(this.initialPageNum, initialParsed?.totalPages || 1);
-    this.siteLowPrice = initialParsed?.siteLowPrice ?? null;
-    this.siteHighPrice = initialParsed?.siteHighPrice ?? null;
-    this.serverMinPrice = adapter.getServerMinPrice ? adapter.getServerMinPrice(this.urlObj) : null;
-    this.relatedSearches = initialParsed?.relatedSearches || [];
-    this.nativeToggles = initialParsed?.nativeToggles || [];
+    const resumeSnap = pageType === 'results' ? consumeCfResumeSnapshot(adapter.id) : null;
+    this.restoredResumeJob = null;
 
-    this.loader = new PageLoader(adapter, this.urlObj);
-    if (pageType === 'results') {
-      this.loader.markPageLoaded(this.initialPageNum);
+    if (resumeSnap && resumeSnap.job) {
+      if (resumeSnap.job.kind === 'pages' || resumeSnap.job.kind === 'variants') {
+        try {
+          if (resumeSnap.baseUrl) this.urlObj = new URL(resumeSnap.baseUrl);
+        } catch {
+          // keep current urlObj
+        }
+        this.baseQuery = resumeSnap.baseQuery || this.baseQuery;
+        this.initialPageNum = Math.max(1, Number(resumeSnap.initialPageNum) || 1);
+        this.appendRawItems(resumeSnap.items || []);
+        this.appendRawItems(initialParsed?.items || []);
+
+        this.totalUpstreamItems = Math.max(
+          Number(resumeSnap.totalUpstreamItems) || 0,
+          initialParsed?.totalItems || 0,
+          this.rawItems.length
+        );
+        this.totalUpstreamPages = Math.max(
+          this.initialPageNum,
+          Number(resumeSnap.totalUpstreamPages) || 1,
+          initialParsed?.totalPages || 1
+        );
+        this.siteLowPrice = resumeSnap.siteLowPrice ?? initialParsed?.siteLowPrice ?? null;
+        this.siteHighPrice = resumeSnap.siteHighPrice ?? initialParsed?.siteHighPrice ?? null;
+        this.serverMinPrice = resumeSnap.serverMinPrice ?? (adapter.getServerMinPrice ? adapter.getServerMinPrice(this.urlObj) : null);
+
+        // Restore clean original URL in address bar without leaving &page=19 stuck
+        try {
+          const hash = encodeHashFilter(resumeSnap.localQuery || '');
+          const cleanBase = this.urlObj.href.split('#')[0];
+          window.history.replaceState(window.history.state, '', hash ? `${cleanBase}#${hash}` : cleanBase);
+        } catch {
+          // ignore
+        }
+      } else {
+        // kind === 'jump' -> we landed directly on the jumped URL
+        this.appendRawItems(initialParsed?.items || []);
+        this.totalUpstreamItems = initialParsed?.totalItems || this.rawItems.length;
+        this.totalUpstreamPages = Math.max(this.initialPageNum, initialParsed?.totalPages || 1);
+        this.siteLowPrice = initialParsed?.siteLowPrice ?? resumeSnap.siteLowPrice ?? null;
+        this.siteHighPrice = initialParsed?.siteHighPrice ?? resumeSnap.siteHighPrice ?? null;
+        this.serverMinPrice = adapter.getServerMinPrice ? adapter.getServerMinPrice(this.urlObj) : null;
+      }
+
+      this.relatedSearches = initialParsed?.relatedSearches || [];
+      this.nativeToggles = initialParsed?.nativeToggles || [];
+
+      this.loader = new PageLoader(adapter, this.urlObj);
+      if (resumeSnap.job.kind === 'pages' || resumeSnap.job.kind === 'variants') {
+        for (const p of resumeSnap.loadedPages || []) {
+          if (Number.isFinite(Number(p)) && Number(p) >= 1) this.loader.markPageLoaded(Number(p));
+        }
+        if ((initialParsed?.items || []).some((it) => !it.isSponsored) || landedPageNum === 1) {
+          this.loader.markPageLoaded(landedPageNum);
+        }
+      } else {
+        this.loader.markPageLoaded(this.initialPageNum);
+      }
+
+      this.localQuery = typeof resumeSnap.localQuery === 'string' ? resumeSnap.localQuery : readInitialLocalFilter();
+      this.priceMin = resumeSnap.job.kind === 'jump' ? this.serverMinPrice : (resumeSnap.priceMin ?? this.serverMinPrice);
+      this.priceMax = resumeSnap.priceMax ?? null;
+      this.sessionHiddenShops = Array.isArray(resumeSnap.sessionHiddenShops) ? resumeSnap.sessionHiddenShops : [];
+      this.sessionOnlyShops = Array.isArray(resumeSnap.sessionOnlyShops) ? resumeSnap.sessionOnlyShops : [];
+      this.restoredResumeJob = resumeSnap.job;
+    } else {
+      this.appendRawItems(initialParsed?.items || []);
+      this.totalUpstreamItems = initialParsed?.totalItems || this.rawItems.length;
+      this.totalUpstreamPages = Math.max(this.initialPageNum, initialParsed?.totalPages || 1);
+      this.siteLowPrice = initialParsed?.siteLowPrice ?? null;
+      this.siteHighPrice = initialParsed?.siteHighPrice ?? null;
+      this.serverMinPrice = adapter.getServerMinPrice ? adapter.getServerMinPrice(this.urlObj) : null;
+      this.relatedSearches = initialParsed?.relatedSearches || [];
+      this.nativeToggles = initialParsed?.nativeToggles || [];
+
+      this.loader = new PageLoader(adapter, this.urlObj);
+      if (pageType === 'results') {
+        this.loader.markPageLoaded(this.initialPageNum);
+      }
+
+      this.localQuery = readInitialLocalFilter();
+      this.priceMin = this.serverMinPrice;
+      this.priceMax = null;
+      this.sessionHiddenShops = [];
+      this.sessionOnlyShops = [];
     }
 
     this.settings = null;
     this.overlayActive = false;
-    this.localQuery = readInitialLocalFilter();
-    this.priceMin = this.serverMinPrice;
-    this.priceMax = null;
     this.shopSearch = '';
-    this.sessionHiddenShops = [];
-    this.sessionOnlyShops = [];
     this.bypassBlacklist = false;
     this.currentPage = 1;
     this.expandedShopExtras = new Set();
     this.loadStatus = '';
     this.variantsFetched = [];
     this.isFetchingVariants = false;
-    this.autoRescued = false;
+    this.autoRescued = Boolean(this.restoredResumeJob);
     this.fetchWarning = null;
     this.serverPageCapReached = false;
+    this.pendingResumeJob = null;
+    this.cfPollTimer = null;
+    this.cfModalActive = false;
+    this.autoProbedOnReturn = false;
 
     this.hostEl = null;
     this.shadow = null;
@@ -212,10 +344,32 @@ export class LvPriceProApp {
           this.shadow.getElementById('lvpp-compare-backdrop')?.classList.remove('is-open');
           this.shadow.getElementById('lvpp-sidebar')?.classList.remove('is-drawer-open');
           this.shadow.getElementById('lvpp-drawer-backdrop')?.classList.remove('is-open');
+          this.closeChallengeModal();
         }
       },
       true
     );
+
+    // If user solved Cloudflare in another tab and returned here, automatically resume once!
+    document.addEventListener('visibilitychange', () => {
+      if (
+        document.visibilityState === 'visible' &&
+        this.overlayActive &&
+        this.pageType === 'results' &&
+        this.fetchWarning?.isChallenge &&
+        this.pendingResumeJob &&
+        !this.cfModalActive &&
+        !this.loader.isLoading &&
+        !this.autoProbedOnReturn
+      ) {
+        this.autoProbedOnReturn = true;
+        setTimeout(() => {
+          if (this.fetchWarning?.isChallenge && this.pendingResumeJob && !this.cfModalActive && !this.loader.isLoading) {
+            this.resumePendingJob({ userInitiated: false });
+          }
+        }, 500);
+      }
+    });
 
     // Support Browser Back/Forward after history.pushState in jumpToServerMinPrice
     window.addEventListener('popstate', () => {
@@ -284,7 +438,14 @@ export class LvPriceProApp {
       this.renderRelated();
       this.renderFetchWarning();
       this.refreshView();
-      this.startAutoPreload();
+      if (this.restoredResumeJob) {
+        const job = this.restoredResumeJob;
+        this.restoredResumeJob = null;
+        this.showToast(`✅ Проверка пройдена! Восстановлено товаров: ${this.rawItems.length} — продолжаем...`, null, 5000);
+        this.executeResumeJob(job, { userInitiated: false });
+      } else {
+        this.startAutoPreload();
+      }
     }
   }
 
@@ -293,6 +454,7 @@ export class LvPriceProApp {
     document.documentElement.classList.remove('lvpp-active');
     this.container.classList.add('is-disabled');
     this.loader.abort();
+    this.closeChallengeModal();
     this.zoom?.hidePopover();
     this.zoom?.closeLightbox();
     const restoreBtn = h(
@@ -977,7 +1139,23 @@ export class LvPriceProApp {
       )
     );
 
-    return [settingsModal, compareModal];
+    const cfModal = h(
+      'div',
+      { className: 'lvpp-backdrop', id: 'lvpp-cf-backdrop' },
+      h(
+        'div',
+        { className: 'lvpp-modal lvpp-cf-modal' },
+        h(
+          'div',
+          { className: 'lvpp-modal-head' },
+          h('h3', null, '🛡 Проверка безопасности сайта'),
+          h('button', { type: 'button', className: 'lvpp-btn lvpp-btn-sm', id: 'lvpp-cf-close-btn' }, '✕')
+        ),
+        h('div', { className: 'lvpp-cf-body', id: 'lvpp-cf-body' })
+      )
+    );
+
+    return [settingsModal, compareModal, cfModal];
   }
 
   // ==================== EVENT BINDINGS ====================
@@ -1408,6 +1586,14 @@ export class LvPriceProApp {
       });
     });
 
+    const cfBg = this.shadow.getElementById('lvpp-cf-backdrop');
+    cfBg?.addEventListener('click', (e) => {
+      if (e.target === cfBg) this.closeChallengeModal();
+    });
+    this.shadow.getElementById('lvpp-cf-close-btn')?.addEventListener('click', () => {
+      this.closeChallengeModal();
+    });
+
     this.shadow.getElementById('lvpp-clear-pinned')?.addEventListener('click', async () => {
       if (this.settings.pinnedItems.length === 0) return;
       const backup = this.settings.pinnedItems.map((it) => ({ ...it }));
@@ -1508,7 +1694,12 @@ export class LvPriceProApp {
         this.loadStatus = cleanMin ? `Загрузка с сервера от ${cleanMin} €...` : 'Загрузка с сервера...';
         this.renderLoaderControls();
       },
-      (err) => this.handleFetchError(err)
+      (err) => {
+        if (err?.isChallenge) {
+          this.pendingResumeJob = { kind: 'jump', minPrice: cleanMin ?? 0, failedUrl: err.url || newUrl };
+        }
+        this.handleFetchError(err, { userInitiated: pushHistory });
+      }
     );
 
     if (step1.aborted || step1.stoppedByError || !step1.parsed || !this.overlayActive) {
@@ -1637,15 +1828,318 @@ export class LvPriceProApp {
     return jumps.slice(0, 3);
   }
 
-  handleFetchError(err) {
+  handleFetchError(err, { userInitiated = false } = {}) {
     if (!err) return;
     this.fetchWarning = err;
+    this.autoProbedOnReturn = false;
     if (err.isPageCap && err.pageNum) {
       this.serverPageCapReached = true;
       this.totalUpstreamPages = Math.min(this.totalUpstreamPages, Math.max(1, err.pageNum - 1));
+      this.pendingResumeJob = null;
     }
     this.renderFetchWarning();
     this.renderLoaderControls();
+
+    if (err.isChallenge && err.url) {
+      if (userInitiated && !err.frameBlocked) {
+        this.openChallengeModal(err);
+      } else {
+        this.showToast(
+          `🛡 Сайт запросил проверку безопасности на стр. ${err.pageNum || '?'}`,
+          {
+            label: err.frameBlocked ? 'Пройти в этой вкладке' : 'Пройти здесь',
+            onClick: () => this.openChallengeModal(err),
+          },
+          10000
+        );
+      }
+    }
+  }
+
+  saveCfResumeSnapshot(job) {
+    if (!job) return;
+    const basePayload = {
+      ts: Date.now(),
+      site: this.adapter.id,
+      baseUrl: this.urlObj.href,
+      baseQuery: this.baseQuery,
+      initialPageNum: this.initialPageNum,
+      totalUpstreamPages: this.totalUpstreamPages,
+      totalUpstreamItems: this.totalUpstreamItems,
+      siteLowPrice: this.siteLowPrice,
+      siteHighPrice: this.siteHighPrice,
+      serverMinPrice: this.serverMinPrice,
+      loadedPages: [...this.loader.loadedPages],
+      localQuery: this.localQuery,
+      priceMin: this.priceMin,
+      priceMax: this.priceMax,
+      sessionHiddenShops: this.sessionHiddenShops,
+      sessionOnlyShops: this.sessionOnlyShops,
+      job,
+    };
+    try {
+      const withItems = { ...basePayload, items: this.rawItems.map(compactItemForSnapshot) };
+      window.sessionStorage.setItem(CF_RESUME_KEY, JSON.stringify(withItems));
+    } catch {
+      // Fallback if 5MB sessionStorage quota exceeded: still preserve job & filters so auto-resume works!
+      try {
+        window.sessionStorage.setItem(
+          CF_RESUME_KEY,
+          JSON.stringify({ ...basePayload, loadedPages: [], items: [] })
+        );
+      } catch {
+        // ignore private-mode sessionStorage errors
+      }
+    }
+  }
+
+  navigateSameTabForChallenge(failedUrl, job = null) {
+    const target = failedUrl || this.fetchWarning?.url;
+    if (!target) return;
+    const effectiveJob = job || this.pendingResumeJob || {
+      kind: 'pages',
+      pages: this.fetchWarning?.pageNum ? [this.fetchWarning.pageNum] : [],
+      loadAll: false,
+      failedUrl: target,
+      pageNum: this.fetchWarning?.pageNum || null,
+    };
+    this.closeChallengeModal();
+    this.saveCfResumeSnapshot(effectiveJob);
+    window.location.href = target;
+  }
+
+  closeChallengeModal() {
+    this.cfModalActive = false;
+    if (this.cfPollTimer) {
+      clearInterval(this.cfPollTimer);
+      this.cfPollTimer = null;
+    }
+    const backdrop = this.shadow?.getElementById('lvpp-cf-backdrop');
+    backdrop?.classList.remove('is-open');
+    const body = this.shadow?.getElementById('lvpp-cf-body');
+    if (body) mountChildren(body);
+  }
+
+  openChallengeModal(err) {
+    const targetUrl = err?.url || this.fetchWarning?.url;
+    if (!targetUrl) return;
+
+    // If the site explicitly forbids framing (X-Frame-Options: DENY / frame-ancestors 'none'),
+    // go straight to same-tab challenge with automatic progress snapshot & auto-resume!
+    if (err?.frameBlocked) {
+      this.navigateSameTabForChallenge(targetUrl, this.pendingResumeJob);
+      return;
+    }
+
+    const backdrop = this.shadow.getElementById('lvpp-cf-backdrop');
+    const body = this.shadow.getElementById('lvpp-cf-body');
+    if (!backdrop || !body) {
+      this.navigateSameTabForChallenge(targetUrl, this.pendingResumeJob);
+      return;
+    }
+
+    this.closeChallengeModal();
+    this.cfModalActive = true;
+
+    const frameBlockedHint = h(
+      'div',
+      { className: 'lvpp-junk-banner is-danger', style: { display: 'none' } },
+      h(
+        'div',
+        { className: 'lvpp-junk-banner-text' },
+        h('b', null, 'Проверка не смогла открыться во встроенном окне'),
+        ' — нажми кнопку справа, чтобы пройти её прямо в этой вкладке (все загруженные товары сохранятся и загрузка продолжится сама).'
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'lvpp-btn lvpp-btn-sm lvpp-btn-primary',
+          onClick: () => this.navigateSameTabForChallenge(targetUrl, this.pendingResumeJob),
+        },
+        'Пройти в этой вкладке →'
+      )
+    );
+
+    const iframe = h('iframe', {
+      className: 'lvpp-cf-iframe',
+      id: 'lvpp-cf-iframe',
+      src: targetUrl,
+      title: 'Проверка безопасности сайта',
+    });
+
+    const checkIframeCleared = () => {
+      if (!this.cfModalActive) return;
+      let doc = null;
+      let href = '';
+      try {
+        doc = iframe.contentDocument;
+        href = iframe.contentWindow?.location?.href || '';
+      } catch {
+        frameBlockedHint.style.display = 'flex';
+        return;
+      }
+      if (!doc || !href || href === 'about:blank') return;
+      if (!/^https?:\/\//i.test(href)) {
+        frameBlockedHint.style.display = 'flex';
+        return;
+      }
+      if (isChallengeDocument(doc)) {
+        // Challenge is visibly displayed to the user — wait patiently until user completes it.
+        return;
+      }
+      const hasRealSite = Boolean(
+        doc.querySelector(
+          'main > article, main > .search-stats, form#search_form, form#headsearchform, .main_container .precebloks, .main_container'
+        )
+      );
+      if (!hasRealSite) return;
+
+      // User completed the challenge! Extract items from this already-loaded document, close modal, and auto-resume!
+      let parsed = null;
+      try {
+        parsed = this.adapter.parseDocument(doc, href);
+      } catch {
+        parsed = null;
+      }
+      const failedPageNum = err?.pageNum || this.fetchWarning?.pageNum || null;
+      this.closeChallengeModal();
+      this.fetchWarning = null;
+      this.renderFetchWarning();
+
+      if (parsed?.items?.length) {
+        const organicCount = parsed.items.filter((i) => !i.isSponsored).length;
+        if (failedPageNum && (failedPageNum === 1 || organicCount > 0)) {
+          this.loader.markPageLoaded(failedPageNum);
+        }
+        this.appendRawItems(parsed.items);
+        if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) {
+          this.totalUpstreamPages = parsed.totalPages;
+        }
+        if (parsed.totalItems > this.totalUpstreamItems) {
+          this.totalUpstreamItems = parsed.totalItems;
+        }
+        this.refreshView();
+      }
+
+      this.showToast('✅ Проверка пройдена — продолжаем загрузку...');
+      this.resumePendingJob({ userInitiated: false });
+    };
+
+    iframe.addEventListener('load', checkIframeCleared);
+    this.cfPollTimer = setInterval(checkIframeCleared, 1200);
+
+    mountChildren(
+      body,
+      h(
+        'div',
+        { className: 'lvpp-small lvpp-muted' },
+        'Пройди проверку безопасности ниже — как только сайт пропустит, окно закроется само и загрузка автоматически продолжится с того же места.'
+      ),
+      frameBlockedHint,
+      h('div', { className: 'lvpp-cf-iframe-wrap' }, iframe),
+      h(
+        'div',
+        { className: 'lvpp-cf-footer' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'lvpp-btn lvpp-btn-sm',
+            title: 'Если проверка не прогружается во фрейме — открыть в этой же вкладке с сохранением всех загруженных товаров',
+            onClick: () => this.navigateSameTabForChallenge(targetUrl, this.pendingResumeJob),
+          },
+          'Не грузится? Пройти в этой вкладке →'
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'lvpp-btn lvpp-btn-sm lvpp-btn-primary',
+              onClick: () => {
+                this.closeChallengeModal();
+                this.resumePendingJob({ userInitiated: true });
+              },
+            },
+            'Я прошёл — продолжить'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'lvpp-btn lvpp-btn-sm',
+              onClick: () => this.closeChallengeModal(),
+            },
+            'Отмена'
+          )
+        )
+      )
+    );
+
+    backdrop.classList.add('is-open');
+  }
+
+  async resumePendingJob({ userInitiated = true } = {}) {
+    const job = this.pendingResumeJob;
+    const warnPage = this.fetchWarning?.pageNum || null;
+    this.fetchWarning = null;
+    this.renderFetchWarning();
+
+    if (job) {
+      this.pendingResumeJob = null;
+      await this.executeResumeJob(job, { userInitiated });
+      return;
+    }
+    if (warnPage) {
+      await this.loadUpstreamPages([warnPage], { loadAll: false, userInitiated });
+    }
+  }
+
+  async executeResumeJob(job, { userInitiated = false } = {}) {
+    if (!job) return;
+    if (job.kind === 'jump') {
+      if (this.serverMinPrice === (job.minPrice || null) && this.rawItems.length > 0) {
+        // Already landed on the jumped URL after same-tab challenge; preload pages 2..3 if configured
+        const desiredTotal = Math.min(this.totalUpstreamPages, Math.max(1, Math.min(3, this.settings.autoLoadPages || 1)));
+        const more = [];
+        for (let p = 2; p <= desiredTotal; p++) {
+          if (!this.loader.loadedPages.has(p)) more.push(p);
+        }
+        if (more.length > 0) await this.loadUpstreamPages(more, { loadAll: false, userInitiated });
+      } else {
+        await this.jumpToServerMinPrice(job.minPrice ?? 0, { pushHistory: false });
+      }
+      return;
+    }
+    if (job.kind === 'variants') {
+      await this.fetchSmartVariants();
+      return;
+    }
+    if (job.kind === 'pages') {
+      const remaining = job.loadAll
+        ? this.getAllUnloadedPages()
+        : (job.pages || []).filter((p) => p >= 1 && p <= this.totalUpstreamPages && !this.loader.loadedPages.has(p));
+      if (remaining.length > 0) {
+        await this.loadUpstreamPages(remaining, { loadAll: Boolean(job.loadAll), userInitiated });
+      } else {
+        this.renderLoaderControls();
+      }
+    }
+  }
+
+  getAllUnloadedPages() {
+    const forward = [];
+    for (let p = this.initialPageNum; p <= this.totalUpstreamPages; p++) {
+      if (!this.loader.loadedPages.has(p)) forward.push(p);
+    }
+    const earlier = [];
+    for (let p = 1; p < this.initialPageNum; p++) {
+      if (!this.loader.loadedPages.has(p)) earlier.push(p);
+    }
+    return [...forward, ...earlier];
   }
 
   renderFetchWarning() {
@@ -1659,10 +2153,10 @@ export class LvPriceProApp {
 
     const isChallenge = Boolean(w.isChallenge);
     const title = isChallenge
-      ? `🛡 Сайт запросил проверку безопасности / лимит запросов на стр. ${w.pageNum || '?'} (${w.message})`
+      ? `🛡 Сайт запросил проверку безопасности на стр. ${w.pageNum || '?'} (${w.message})`
       : `⚠ ${w.message}`;
     const hint = isChallenge
-      ? 'Фоновая подгрузка остановлена. 1) Открой страницу в новой вкладке и пройди проверку (аддон её не скроет) → 2) Вернись сюда и нажми «Повторить».'
+      ? 'Подгрузка поставлена на паузу. Пройди проверку прямо здесь (без новых вкладок) — загрузка продолжится сама с того же места.'
       : w.isPageCap
         ? 'Дальше сайт больше не отдаёт товары. Используй фильтр «От € с сервера», чтобы пропустить дешёвые страницы.'
         : 'Попробуй чуть позже или открой страницу напрямую.';
@@ -1676,7 +2170,32 @@ export class LvPriceProApp {
         h(
           'div',
           { className: 'lvpp-junk-banner-actions' },
-          w.url && !w.isPageCap
+          isChallenge && w.url
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lvpp-btn lvpp-btn-sm lvpp-btn-primary',
+                  id: 'lvpp-cf-solve-inline',
+                  onClick: () => this.openChallengeModal(w),
+                },
+                w.frameBlocked ? '🛡 Пройти в этой вкладке →' : '🛡 Пройти проверку здесь'
+              )
+            : null,
+          isChallenge && w.url && !w.frameBlocked
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lvpp-btn lvpp-btn-sm',
+                  id: 'lvpp-cf-solve-sametab',
+                  title: 'Открыть проверку прямо в этой вкладке (все загруженные товары сохранятся и загрузка продолжится сама)',
+                  onClick: () => this.navigateSameTabForChallenge(w.url, this.pendingResumeJob),
+                },
+                'В этой вкладке'
+              )
+            : null,
+          !isChallenge && w.url && !w.isPageCap
             ? h(
                 'a',
                 {
@@ -1689,20 +2208,16 @@ export class LvPriceProApp {
                 `Открыть стр. ${w.pageNum || ''} ↗`
               )
             : null,
-          w.pageNum && !w.isPageCap
+          !w.isPageCap
             ? h(
                 'button',
                 {
                   type: 'button',
                   className: 'lvpp-btn lvpp-btn-sm',
-                  onClick: () => {
-                    const p = w.pageNum;
-                    this.fetchWarning = null;
-                    this.renderFetchWarning();
-                    this.loadUpstreamPages([p]);
-                  },
+                  id: 'lvpp-cf-resume-btn',
+                  onClick: () => this.resumePendingJob({ userInitiated: true }),
                 },
-                'Повторить'
+                isChallenge ? 'Продолжить' : 'Повторить'
               )
             : null,
           h(
@@ -1712,6 +2227,7 @@ export class LvPriceProApp {
               className: 'lvpp-btn lvpp-btn-sm',
               onClick: () => {
                 this.fetchWarning = null;
+                this.pendingResumeJob = null;
                 this.renderFetchWarning();
               },
             },
@@ -1722,42 +2238,74 @@ export class LvPriceProApp {
     );
   }
 
-  async loadUpstreamPages(pageNumbers) {
+  async loadUpstreamPages(pageNumbers, { loadAll = false, userInitiated = false } = {}) {
     const bar = this.shadow.getElementById('lvpp-progress-bar');
     const fill = this.shadow.getElementById('lvpp-progress-fill');
     bar?.classList.add('is-active');
     this.fetchWarning = null;
     this.renderFetchWarning();
 
-    const res = await this.loader.loadPages(
-      pageNumbers,
-      (parsed) => {
-        if (parsed.items?.length) {
-          this.appendRawItems(parsed.items);
+    let queue = [...(pageNumbers || [])];
+    let lastRes = { stoppedByError: false, reachedEnd: false, aborted: false, remainingPages: [] };
+
+    while (queue.length > 0 && this.overlayActive) {
+      let stoppedErr = null;
+      lastRes = await this.loader.loadPages(
+        queue,
+        (parsed) => {
+          if (parsed.items?.length) {
+            this.appendRawItems(parsed.items);
+          }
+          if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) {
+            this.totalUpstreamPages = parsed.totalPages;
+          }
+          if (parsed.totalItems > this.totalUpstreamItems) {
+            this.totalUpstreamItems = parsed.totalItems;
+          }
+          this.refreshView();
+        },
+        (prog) => {
+          this.loadStatus = loadAll
+            ? `Загрузка стр. ${prog.pageNum}/${this.totalUpstreamPages}...`
+            : prog.status || '';
+          const totalForPct = loadAll ? this.totalUpstreamPages : prog.total;
+          const curForPct = loadAll ? this.getLoadedPagesInRangeCount() : prog.current;
+          const pct = totalForPct > 0 ? Math.min(100, Math.round((curForPct / totalForPct) * 100)) : 100;
+          if (fill) fill.style.width = `${pct}%`;
+          this.renderLoaderControls();
+        },
+        (err) => {
+          stoppedErr = err;
         }
-        if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) {
-          this.totalUpstreamPages = parsed.totalPages;
+      );
+
+      if (stoppedErr) {
+        if (stoppedErr.isChallenge) {
+          this.pendingResumeJob = {
+            kind: 'pages',
+            pages: lastRes.remainingPages || [],
+            loadAll,
+            failedUrl: stoppedErr.url,
+            pageNum: stoppedErr.pageNum,
+          };
         }
-        if (parsed.totalItems > this.totalUpstreamItems) {
-          this.totalUpstreamItems = parsed.totalItems;
-        }
-        this.refreshView();
-      },
-      (prog) => {
-        this.loadStatus = prog.status || '';
-        const pct = prog.total > 0 ? Math.round((prog.current / prog.total) * 100) : 100;
-        if (fill) fill.style.width = `${pct}%`;
-        this.renderLoaderControls();
-      },
-      (err) => this.handleFetchError(err)
-    );
+        this.handleFetchError(stoppedErr, { userInitiated });
+        break;
+      }
+
+      if (lastRes.aborted || lastRes.stoppedByError || lastRes.reachedEnd) break;
+      if (!loadAll) break;
+
+      // Dynamic pagination discovery: if upstream revealed more pages while loading, keep going to the end!
+      queue = this.getAllUnloadedPages();
+    }
 
     if (!this.loader.isLoading) {
       bar?.classList.remove('is-active');
       this.loadStatus = '';
       this.renderLoaderControls();
     }
-    return res;
+    return lastRes;
   }
 
   async fetchSmartVariants() {
@@ -1785,7 +2333,12 @@ export class LvPriceProApp {
         if (fill) fill.style.width = `${pct}%`;
         this.renderLoaderControls();
       },
-      (err) => this.handleFetchError(err),
+      (err) => {
+        if (err?.isChallenge) {
+          this.pendingResumeJob = { kind: 'variants', failedUrl: err.url };
+        }
+        this.handleFetchError(err, { userInitiated: true });
+      },
       this.serverMinPrice
     );
 
@@ -1830,6 +2383,8 @@ export class LvPriceProApp {
       sessionOnlyShops: this.sessionOnlyShops,
       accessoryStopwords: this.settings.accessoryStopwords,
       accessoryBrands: this.settings.accessoryBrands,
+      accessoryPrepositions: this.settings.accessoryPrepositions,
+      accessoryCategories: this.settings.accessoryCategories,
       accessoryCheckPrepositions: this.settings.accessoryCheckPrepositions,
       accessoryCheckCategory: this.settings.accessoryCheckCategory,
       sortBy: this.settings.sortBy,
@@ -2230,13 +2785,14 @@ export class LvPriceProApp {
             className: 'lvpp-btn lvpp-btn-sm lvpp-btn-danger',
             id: 'lvpp-stop-load',
             onClick: () => {
+              this.pendingResumeJob = null;
               this.loader.abort();
               this.shadow.getElementById('lvpp-progress-bar')?.classList.remove('is-active');
               this.loadStatus = '';
               this.renderLoaderControls();
             },
           },
-          'Стоп'
+          '⏹ Стоп'
         )
       );
       return;
@@ -2249,7 +2805,7 @@ export class LvPriceProApp {
     }
 
     const nextBatch = remaining.slice(0, 3);
-    const maxAll = remaining.slice(0, 6);
+    const allRemaining = this.getAllUnloadedPages();
     mountChildren(
       wrap,
       missingEarlier.length > 0 && remainingForward.length > 0
@@ -2259,7 +2815,7 @@ export class LvPriceProApp {
               type: 'button',
               className: 'lvpp-btn lvpp-btn-sm',
               title: 'Загрузить пропущенные первые страницы',
-              onClick: () => this.loadUpstreamPages(missingEarlier.slice(0, 3)),
+              onClick: () => this.loadUpstreamPages(missingEarlier.slice(0, 3), { loadAll: false, userInitiated: true }),
             },
             '« С 1-й стр.'
           )
@@ -2270,22 +2826,22 @@ export class LvPriceProApp {
           type: 'button',
           className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
           id: 'lvpp-load-more',
-          onClick: () => this.loadUpstreamPages(nextBatch),
+          onClick: () => this.loadUpstreamPages(nextBatch, { loadAll: false, userInitiated: true }),
         },
         icon('download'),
         ` + ещё ${nextBatch.length} стр.`
       ),
-      remaining.length > 3
+      allRemaining.length > 3
         ? h(
             'button',
             {
               type: 'button',
               className: 'lvpp-btn lvpp-btn-sm',
               id: 'lvpp-load-many',
-              title: `Подгрузить до ${maxAll.length} следующих страниц`,
-              onClick: () => this.loadUpstreamPages(maxAll),
+              title: `Загрузить все оставшиеся страницы до конца (${allRemaining.length} стр., можно остановить кнопкой «Стоп»)`,
+              onClick: () => this.loadUpstreamPages(allRemaining, { loadAll: true, userInitiated: true }),
             },
-            `Догрузить ${maxAll.length} стр.`
+            `Загрузить все (${allRemaining.length} стр.)`
           )
         : null
     );
@@ -3047,6 +3603,18 @@ export class LvPriceProApp {
       this.settings.accessoryBrands.join(', ')
     );
 
+    const accPrepsTextarea = h(
+      'textarea',
+      { className: 'lvpp-textarea is-compact', id: 'lvpp-acc-preps-textarea' },
+      this.settings.accessoryPrepositions.join(', ')
+    );
+
+    const accCatsTextarea = h(
+      'textarea',
+      { className: 'lvpp-textarea is-compact', id: 'lvpp-acc-cats-textarea' },
+      this.settings.accessoryCategories.join(', ')
+    );
+
     const importTextarea = h('textarea', {
       className: 'lvpp-textarea',
       id: 'lvpp-import-textarea',
@@ -3163,20 +3731,28 @@ export class LvPriceProApp {
       h(
         'div',
         { className: 'lvpp-field-group' },
-        h('div', { className: 'lvpp-field-label' }, 'Фильтр «Без аксессуаров» — правила и свои стоп-слова / бренды'),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } }, prepChk, h('span', null, 'Отсекать по предлогам совместимости (for / priekš / do / na / für / для + запрос)')),
-          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } }, catChk, h('span', null, 'Отсекать по конечной категории товара (Vāciņi, Stikli, Aksesuāri, Rezerves daļas…)'))
-        ),
-        h('div', { className: 'lvpp-small lvpp-muted', style: { marginTop: '4px' } }, 'Стоп-слова аксессуаров (через запятую, * в конце = префикс, напр. aizsarg*):'),
+        h('div', { className: 'lvpp-field-label' }, 'Фильтр «Без аксессуаров» — все 4 слоя настраиваются вручную'),
+        h('div', { className: 'lvpp-small lvpp-muted', style: { marginTop: '2px' } }, '1. Стоп-слова аксессуаров (через запятую, * в конце = префикс, напр. stikl*, aizsarg*):'),
         accWordsTextarea,
-        h('div', { className: 'lvpp-small lvpp-muted', style: { marginTop: '4px' } }, 'Чисто аксессуарные бренды (через запятую — отключаются, если сам ищешь бренд):'),
+        h('div', { className: 'lvpp-small lvpp-muted', style: { marginTop: '4px' } }, '2. Чисто аксессуарные бренды (отключаются, если сам ищешь этот бренд):'),
         accBrandsTextarea,
         h(
+          'label',
+          { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', marginTop: '4px' } },
+          prepChk,
+          h('span', null, '3. Отсекать по предлогам совместимости (предлог + слово из запроса):')
+        ),
+        accPrepsTextarea,
+        h(
+          'label',
+          { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', marginTop: '4px' } },
+          catChk,
+          h('span', null, '4. Отсекать по конечной категории товара (поддерживает * в конце):')
+        ),
+        accCatsTextarea,
+        h(
           'div',
-          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '4px' } },
           h(
             'button',
             {
@@ -3186,11 +3762,14 @@ export class LvPriceProApp {
               onClick: async () => {
                 const parseList = (txt) =>
                   [...new Set(String(txt || '').split(/[,\n]+/).map((s) => s.toLowerCase().trim()).filter(Boolean))];
+                this.settings.accessoryRulesCustom = true;
                 this.settings.accessoryStopwords = parseList(accWordsTextarea.value);
                 this.settings.accessoryBrands = parseList(accBrandsTextarea.value);
+                this.settings.accessoryPrepositions = parseList(accPrepsTextarea.value);
+                this.settings.accessoryCategories = parseList(accCatsTextarea.value);
                 await this.persistSettings();
                 this.showToast(
-                  `Сохранено: ${this.settings.accessoryStopwords.length} слов, ${this.settings.accessoryBrands.length} брендов`
+                  `Сохранено: ${this.settings.accessoryStopwords.length} слов, ${this.settings.accessoryBrands.length} брендов, ${this.settings.accessoryPrepositions.length} предл., ${this.settings.accessoryCategories.length} катег.`
                 );
                 if (this.pageType === 'results') this.refreshView();
               },
@@ -3203,17 +3782,22 @@ export class LvPriceProApp {
               type: 'button',
               className: 'lvpp-btn lvpp-btn-sm',
               onClick: async () => {
+                this.settings.accessoryRulesCustom = false;
                 this.settings.accessoryStopwords = [...ACCESSORY_STOPWORDS];
                 this.settings.accessoryBrands = [...ACCESSORY_BRANDS];
+                this.settings.accessoryPrepositions = [...ACCESSORY_PREPOSITIONS];
+                this.settings.accessoryCategories = [...ACCESSORY_CATEGORY_LEAVES];
                 this.settings.accessoryCheckPrepositions = true;
                 this.settings.accessoryCheckCategory = true;
                 accWordsTextarea.value = this.settings.accessoryStopwords.join(', ');
                 accBrandsTextarea.value = this.settings.accessoryBrands.join(', ');
+                accPrepsTextarea.value = this.settings.accessoryPrepositions.join(', ');
+                accCatsTextarea.value = this.settings.accessoryCategories.join(', ');
                 prepChk.checked = true;
                 catChk.checked = true;
                 await this.persistSettings();
                 if (this.pageType === 'results') this.refreshView();
-                this.showToast('Правила аксессуаров сброшены по умолчанию');
+                this.showToast('Все 4 слоя правил аксессуаров сброшены по умолчанию');
               },
             },
             'По умолчанию'
@@ -3328,7 +3912,7 @@ export class LvPriceProApp {
     backdrop.classList.add('is-open');
   }
 
-  showToast(message, action = null) {
+  showToast(message, action = null, durationMs = 4000) {
     const toast = this.shadow.getElementById('lvpp-toast');
     if (!toast) return;
     clearTimeout(this.toastTimer);
@@ -3352,6 +3936,6 @@ export class LvPriceProApp {
         : null
     );
     toast.classList.add('is-show');
-    this.toastTimer = setTimeout(() => toast.classList.remove('is-show'), 4000);
+    this.toastTimer = setTimeout(() => toast.classList.remove('is-show'), durationMs);
   }
 }

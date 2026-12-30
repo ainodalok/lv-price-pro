@@ -1,6 +1,7 @@
 // Default settings, presets, accessory rules, and unit constants
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.0';
+export const RULES_VERSION = 2;
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';
 
@@ -44,17 +45,18 @@ export const TRUSTED_LV_SHOPS = [
 // that false-match real electronics (Dual-Band routers, laptops, AirPods Charging Case, Gorilla Glass, etc.).
 export const ACCESSORY_STOPWORDS = [
   // Latvian
-  'aizsarg*', 'vacin*', 'macin*', 'aizsargstikl*', 'stiklins', 'stikli', 'plev*',
+  'aizsarg*', 'vacin*', 'macin*', 'aizsargstikl*', 'stikl*', 'plev*',
   'kabelis', 'kabeli', 'vads', 'ladetaj*', 'turetaj*', 'siksn*', 'rezerves',
   'detala', 'uzlim*', 'futlar*', 'apvalk*', 'stativ*', 'apdrosinas*',
-  'rudits stikls', 'ekrana aizsargs', 'lecu aizsarg*', 'kameras aizsarg*',
+  'rudits stikls', 'ruditais stikls', 'ekrana aizsargs', 'lecu aizsarg*', 'kameras aizsarg*',
   // English
   'phone case', 'protective case', 'silicone case', 'leather case', 'magsafe case',
+  'flip case', 'wallet case', 'book case', 'clear case', 'cover',
   'bumper', 'folio', 'sleeve', 'pouch', 'holster',
-  'tempered glass', 'screen protector', 'lens protector', 'camera protector',
+  'tempered glass', 'privacy glass', 'screen protector', 'lens protector', 'camera protector',
   'hydrogel', 'cable', 'charger', 'car holder', 'phone holder', 'wall mount',
   'watch strap', 'wristband', 'lanyard', 'replacement', 'spare part', 'servicepack',
-  'sticker', 'skin', '9h', '2.5d', '3d glass', 'armour glass', 'armor glass',
+  'sticker', 'skin', '9h', '9d', '6d', '5d', '2.5d', '3d glass', 'armour glass', 'armor glass',
   // Russian
   'чехол', 'стекло', 'бронестекл*', 'пленк*', 'кабель', 'зарядк*', 'зарядное',
   'ремеш*', 'держател*', 'накладк*', 'бампер', 'запчаст*', 'наклейк*', 'гидрогел*',
@@ -70,13 +72,34 @@ export const ACCESSORY_BRANDS = [
   'wozinsky', 'forcell', 'tfo', 'bizon', 'arc pulse', 'torras', 'supcase',
   'mous', 'burga', 'casetify', 'rhinoshield', 'dbrand', 'moft', 'kwmobile',
   'elago', 'catalyst', 'speck', 'benks', 'imoshion', 'roar',
+  'etteri', 'screenor', 'beline', 'goospery', 'zagg', 'skinarma', 'gear4',
+  'x-doria', 'krusell', 'ideal of sweden', 'holdit', 'nudient',
+  'cellularline', 'celly', 'puro', 'mocolo', 'hofi', 'i-blason',
+  'caseology', 'cyrill', 'decoded', 'mujjo',
+];
+
+// Multilingual compatibility prepositions ("for iPhone", "priekš iPhone", "do iPhone", "для iPhone")
+export const ACCESSORY_PREPOSITIONS = [
+  'for', 'priekš', 'do', 'na', 'für', 'для', 'skirtas',
 ];
 
 // Category leaf keywords that identify accessory / spare-part categories
 export const ACCESSORY_CATEGORY_LEAVES = [
-  'aksesuar*', 'vacin*', 'macin*', 'stikl*', 'plev*', 'kabel*', 'ladetaj*',
+  'aksesuar*', 'piederum*', 'aizsarg*', 'vacin*', 'macin*', 'stikl*', 'plev*', 'kabel*', 'ladetaj*',
   'turetaj*', 'siksn*', 'rezerves', 'detal*', 'apvalk*', 'futlar*',
   'cases', 'covers', 'protectors', 'cables', 'chargers', 'accessories',
+];
+
+// Additions introduced in rulesVersion 2 (union-merged once for existing v1.0/v1.1 users)
+export const V2_ADDED_STOPWORDS = [
+  'stikl*', 'ruditais stikls', 'flip case', 'wallet case', 'book case', 'clear case', 'cover',
+  'privacy glass', '9d', '6d', '5d',
+];
+export const V2_ADDED_BRANDS = [
+  'etteri', 'screenor', 'beline', 'goospery', 'zagg', 'skinarma', 'gear4',
+  'x-doria', 'krusell', 'ideal of sweden', 'holdit', 'nudient',
+  'cellularline', 'celly', 'puro', 'mocolo', 'hofi', 'i-blason',
+  'caseology', 'cyrill', 'decoded', 'mujjo',
 ];
 
 export const VALID_PER_PAGE = [0, 30, 50, 100, 200];
@@ -103,8 +126,12 @@ export const DEFAULT_SETTINGS = {
   sortBy: 'price_asc',
   blacklistedShops: ['joom.com', 'anete.lv'],
   trustedShops: [...TRUSTED_LV_SHOPS],
+  rulesVersion: RULES_VERSION,
+  accessoryRulesCustom: false,
   accessoryStopwords: [...ACCESSORY_STOPWORDS],
   accessoryBrands: [...ACCESSORY_BRANDS],
+  accessoryPrepositions: [...ACCESSORY_PREPOSITIONS],
+  accessoryCategories: [...ACCESSORY_CATEGORY_LEAVES],
   accessoryCheckPrepositions: true,
   accessoryCheckCategory: true,
   pinnedItems: [],

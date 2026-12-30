@@ -2,6 +2,10 @@
 dist/
 release/
 
+# Local credentials (NEVER commit!)
+.env
+.env.*
+
 # Python caches & environments
 __pycache__/
 *.py[cod]

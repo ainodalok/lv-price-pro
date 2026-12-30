@@ -24,78 +24,9 @@ build.build()
 
 
 def build_unit_test_bundle() -> str:
-    compiled = {}
-    order = []
-
-    def resolve_any(from_file: Path, spec: str) -> str:
-        return (from_file.parent / spec).resolve().relative_to(ROOT).as_posix()
-
-    def visit(rel_path: str):
-        if rel_path in compiled:
-            return
-        fp = ROOT / rel_path
-        code = fp.read_text(encoding="utf-8")
-        deps = []
-
-        def repl_imp(m):
-            dep_id = resolve_any(fp, m.group(2))
-            deps.append(dep_id)
-            bindings = []
-            for p in m.group(1).split(","):
-                p = p.strip()
-                if not p:
-                    continue
-                if " as " in p:
-                    o, a = [x.strip() for x in p.split(" as ", 1)]
-                    bindings.append(f"{o}: {a}")
-                else:
-                    bindings.append(p)
-            return "const { " + ", ".join(bindings) + " } = __require(" + json.dumps(dep_id) + ");"
-
-        t = build.IMPORT_RE.sub(repl_imp, code)
-        exps = []
-
-        def repl_ed(m):
-            exps.append((m.group(3), m.group(3)))
-            return f"{m.group(1)}{m.group(2)} {m.group(3)}"
-
-        t = build.EXPORT_DECL_RE.sub(repl_ed, t)
-
-        def repl_eb(m):
-            for p in m.group(1).split(","):
-                p = p.strip()
-                if not p:
-                    continue
-                if " as " in p:
-                    l, e = [x.strip() for x in p.split(" as ", 1)]
-                    exps.append((e, l))
-                else:
-                    exps.append((p, p))
-            return ""
-
-        t = build.EXPORT_BLOCK_RE.sub(repl_eb, t)
-        exp_lines = "\n".join(f"  __exports[{json.dumps(e)}] = {l};" for e, l in exps)
-        compiled[rel_path] = (
-            f"__modules[{json.dumps(rel_path)}] = function(__exports, __require) {{\n{t}\n{exp_lines}\n}};\n"
-        )
-        for d in deps:
-            visit(d)
-        order.append(rel_path)
-
-    visit("tests/unit_tests.js")
-    return "\n".join([
-        "window.__runLvppUnitTests = function() {",
-        "  const __modules = Object.create(null);",
-        "  const __cache = Object.create(null);",
-        "  function __require(id) {",
-        "    if (__cache[id]) return __cache[id].exports;",
-        "    const mod = { exports: {} }; __cache[id] = mod;",
-        "    __modules[id](mod.exports, __require); return mod.exports;",
-        "  }",
-        *[compiled[k] for k in order],
-        '  return __require("tests/unit_tests.js").runAllTests();',
-        "};",
-    ])
+    return build.bundle_entry("tests/unit_tests.js", base_dir=ROOT, export_global="__lvppUnitMod") + (
+        "\nwindow.__runLvppUnitTests = function() { return window.__lvppUnitMod.runAllTests(); };\n"
+    )
 
 
 UNIT_BUNDLE = build_unit_test_bundle()
@@ -393,6 +324,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.send_text(UNIT_BUNDLE, "application/javascript")
         if parsed.path == "/dist/chromium/content.js":
             js = (ROOT / "dist/chromium/content.js").read_text(encoding="utf-8")
+            return self.send_text(js, "application/javascript")
+        if parsed.path == "/dist/chromium/popup/popup.html":
+            html = (ROOT / "dist/chromium/popup/popup.html").read_text(encoding="utf-8")
+            return self.send_text(html, "text/html")
+        if parsed.path == "/dist/chromium/popup/popup.js":
+            js = (ROOT / "dist/chromium/popup/popup.js").read_text(encoding="utf-8")
             return self.send_text(js, "application/javascript")
         if parsed.path == "/kingston-16gb-ddr5":
             offset = int(qs.get("offset", ["0"])[0])

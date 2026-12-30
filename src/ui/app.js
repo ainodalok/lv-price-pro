@@ -1,5 +1,7 @@
-// LV Price Pro — Main Shadow DOM Application (Homepage + Search Results)
-// Built 100% with safe DOM APIs (zero innerHTML -> AMO addons-linter clean)
+// LV Price Pro — Hardened Shadow DOM Application (Homepage + Search Results)
+// - 100% safe DOM APIs (zero innerHTML -> Mozilla AMO clean)
+// - Debounced local filter & hash sync, atomic server price jumps, abort-safe PageLoader integration
+// - Cross-tab/popup live sync via storage.onChanged, Active Filters bar, Grid/List/Table parity
 
 import {
   ACCESSORY_BRANDS,
@@ -14,6 +16,7 @@ import { extractMinPriceFromQuery, extractUpstreamQuery, parseQuery } from '../c
 import {
   exportSettingsJson,
   loadSettings,
+  onSettingsChanged,
   parseImportedSettingsJson,
   saveSettings,
 } from '../core/storage.js';
@@ -52,45 +55,35 @@ function buildIdealoUrl(item) {
 
 function encodeHashFilter(filterText) {
   if (!filterText || !filterText.trim()) return '';
-  return `${HASH_PREFIX}${encodeURIComponent(filterText.trim())}`;
+  return `${HASH_PREFIX}${encodeURIComponent(filterText.trim().slice(0, 512))}`;
 }
 
 function readInitialLocalFilter() {
-  try {
-    const hash = window.location.hash || '';
-    const idx = hash.indexOf(HASH_PREFIX);
-    if (idx !== -1) {
-      return decodeURIComponent(hash.slice(idx + HASH_PREFIX.length));
-    }
-  } catch {
-    // ignore
-  }
+  let handoffVal = '';
   try {
     const raw = window.sessionStorage.getItem(HANDOFF_KEY);
+    // Always consume & clear unconditionally so stale handoffs can NEVER leak to future searches
     if (raw) {
       window.sessionStorage.removeItem(HANDOFF_KEY);
       const parsed = JSON.parse(raw);
-      if (parsed && Date.now() - parsed.ts < 15000 && parsed.filter) {
-        return parsed.filter;
+      if (parsed && typeof parsed.filter === 'string' && Date.now() - Number(parsed.ts || 0) < 15000) {
+        handoffVal = parsed.filter.slice(0, 512);
       }
     }
   } catch {
     // ignore
   }
-  return '';
-}
 
-function writeHashFilter(filterText) {
   try {
-    const base = window.location.href.split('#')[0];
-    const encoded = encodeHashFilter(filterText);
-    const nextUrl = encoded ? `${base}#${encoded}` : base;
-    if (nextUrl !== window.location.href) {
-      window.history.replaceState(null, '', nextUrl);
+    const hash = window.location.hash || '';
+    const idx = hash.indexOf(HASH_PREFIX);
+    if (idx !== -1) {
+      return decodeURIComponent(hash.slice(idx + HASH_PREFIX.length)).slice(0, 512);
     }
   } catch {
     // ignore
   }
+  return handoffVal;
 }
 
 export class LvPriceProApp {
@@ -103,10 +96,12 @@ export class LvPriceProApp {
     this.baseQuery = adapter.getCurrentQuery(document, this.urlObj);
     this.initialPageNum = adapter.getCurrentPageNumber(document, this.urlObj);
 
-    this.rawItems = initialParsed?.items ? [...initialParsed.items] : [];
+    this.rawItems = [];
+    this.seenRawIds = new Set();
+    this.appendRawItems(initialParsed?.items || []);
+
     this.totalUpstreamItems = initialParsed?.totalItems || this.rawItems.length;
-    this.totalUpstreamPages = initialParsed?.totalPages || 1;
-    this.totalUpstreamShops = initialParsed?.totalShops || null;
+    this.totalUpstreamPages = Math.max(this.initialPageNum, initialParsed?.totalPages || 1);
     this.siteLowPrice = initialParsed?.siteLowPrice ?? null;
     this.siteHighPrice = initialParsed?.siteHighPrice ?? null;
     this.serverMinPrice = adapter.getServerMinPrice ? adapter.getServerMinPrice(this.urlObj) : null;
@@ -119,17 +114,19 @@ export class LvPriceProApp {
     }
 
     this.settings = null;
+    this.overlayActive = false;
     this.localQuery = readInitialLocalFilter();
     this.priceMin = this.serverMinPrice;
     this.priceMax = null;
     this.shopSearch = '';
     this.sessionHiddenShops = [];
     this.sessionOnlyShops = [];
+    this.bypassBlacklist = false;
     this.currentPage = 1;
     this.expandedShopExtras = new Set();
     this.loadStatus = '';
-    this.loadProgress = 0;
     this.variantsFetched = [];
+    this.isFetchingVariants = false;
     this.autoRescued = false;
     this.fetchWarning = null;
     this.serverPageCapReached = false;
@@ -138,7 +135,52 @@ export class LvPriceProApp {
     this.shadow = null;
     this.zoom = null;
     this.toastTimer = null;
+    this.filterDebounceTimer = null;
+    this.hashDebounceTimer = null;
     this.lastPipeline = null;
+    this.unsubSettings = null;
+  }
+
+  appendRawItems(incoming) {
+    let added = 0;
+    for (const it of incoming || []) {
+      if (!it || !it.id) continue;
+      if (this.seenRawIds.has(it.id)) continue;
+      this.seenRawIds.add(it.id);
+      this.rawItems.push(it);
+      added++;
+    }
+    return added;
+  }
+
+  replaceRawItems(incoming) {
+    this.rawItems = [];
+    this.seenRawIds.clear();
+    this.expandedShopExtras.clear();
+    this.appendRawItems(incoming);
+  }
+
+  scheduleWriteHash(filterText) {
+    clearTimeout(this.hashDebounceTimer);
+    this.hashDebounceTimer = setTimeout(() => {
+      try {
+        const base = window.location.href.split('#')[0];
+        const encoded = encodeHashFilter(filterText);
+        const nextUrl = encoded ? `${base}#${encoded}` : base;
+        if (nextUrl !== window.location.href) {
+          window.history.replaceState(window.history.state, '', nextUrl);
+        }
+      } catch {
+        // ignore Safari history throttle errors
+      }
+    }, 400);
+  }
+
+  scheduleRefresh() {
+    clearTimeout(this.filterDebounceTimer);
+    this.filterDebounceTimer = setTimeout(() => {
+      this.refreshView();
+    }, 90);
   }
 
   async mount() {
@@ -160,6 +202,46 @@ export class LvPriceProApp {
 
     (document.documentElement || document.body).appendChild(this.hostEl);
     this.zoom = new HoverZoomController(this.shadow, () => Boolean(this.settings?.hoverZoom));
+
+    // Close modals/drawer cleanly on Escape (capture phase works even when focus drops after tag removal)
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Escape' && this.overlayActive) {
+          this.shadow.getElementById('lvpp-settings-backdrop')?.classList.remove('is-open');
+          this.shadow.getElementById('lvpp-compare-backdrop')?.classList.remove('is-open');
+          this.shadow.getElementById('lvpp-sidebar')?.classList.remove('is-drawer-open');
+          this.shadow.getElementById('lvpp-drawer-backdrop')?.classList.remove('is-open');
+        }
+      },
+      true
+    );
+
+    // Support Browser Back/Forward after history.pushState in jumpToServerMinPrice
+    window.addEventListener('popstate', () => {
+      if (this.pageType !== 'results' || !this.overlayActive) return;
+      const curUrl = new URL(window.location.href);
+      const nextServerMin = this.adapter.getServerMinPrice ? this.adapter.getServerMinPrice(curUrl) : null;
+      if (nextServerMin !== this.serverMinPrice) {
+        this.jumpToServerMinPrice(nextServerMin ?? 0, { pushHistory: false });
+      }
+    });
+
+    // Cross-tab & popup live sync (prevents multi-tab blacklist overwrites & toggles live from popup!)
+    this.unsubSettings = onSettingsChanged((nextSettings) => {
+      const prevEnabled = this.settings?.enabled;
+      this.settings = nextSettings;
+      this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
+      if (prevEnabled !== this.settings.enabled) {
+        if (this.settings.enabled) this.enableOverlay();
+        else this.disableOverlay();
+        return;
+      }
+      if (!this.overlayActive) return;
+      this.syncShellControls();
+      if (this.pageType === 'results') this.refreshView();
+      else this.updateBadges();
+    });
 
     if (this.settings.enabled) {
       this.enableOverlay();
@@ -191,20 +273,28 @@ export class LvPriceProApp {
   }
 
   enableOverlay() {
+    this.overlayActive = true;
     document.documentElement.classList.add('lvpp-active');
+    this.container.classList.remove('is-disabled');
     this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
     if (this.pageType === 'home') {
       this.renderHome();
     } else {
       this.renderResultsShell();
+      this.renderRelated();
+      this.renderFetchWarning();
       this.refreshView();
       this.startAutoPreload();
     }
   }
 
   disableOverlay() {
+    this.overlayActive = false;
     document.documentElement.classList.remove('lvpp-active');
+    this.container.classList.add('is-disabled');
     this.loader.abort();
+    this.zoom?.hidePopover();
+    this.zoom?.closeLightbox();
     const restoreBtn = h(
       'button',
       {
@@ -213,7 +303,7 @@ export class LvPriceProApp {
         dataset: { action: 'enable-overlay' },
         onClick: async () => {
           this.settings.enabled = true;
-          await saveSettings(this.settings);
+          await this.persistSettings();
           this.enableOverlay();
         },
       },
@@ -232,19 +322,23 @@ export class LvPriceProApp {
     if (!raw) return;
 
     const parsed = parseQuery(raw);
-    const upstream = extractUpstreamQuery(raw) || raw;
+    const upstream = extractUpstreamQuery(raw);
+    if (!upstream) {
+      this.showToast('Введите хотя бы одно слово товара (не только операторы фильтра)');
+      return;
+    }
+
     const serverMin = extractMinPriceFromQuery(raw);
     const extraFilter = parsed.hasOperators ? raw : '';
 
-    if (extraFilter) {
-      try {
-        window.sessionStorage.setItem(
-          HANDOFF_KEY,
-          JSON.stringify({ filter: extraFilter, ts: Date.now() })
-        );
-      } catch {
-        // ignore
+    try {
+      if (extraFilter && targetSite !== 'other') {
+        window.sessionStorage.setItem(HANDOFF_KEY, JSON.stringify({ filter: extraFilter, ts: Date.now() }));
+      } else {
+        window.sessionStorage.removeItem(HANDOFF_KEY);
       }
+    } catch {
+      // ignore
     }
 
     const hash = encodeHashFilter(extraFilter);
@@ -273,7 +367,7 @@ export class LvPriceProApp {
       type: 'search',
       className: 'lvpp-input',
       id: 'lvpp-home-input',
-      placeholder: 'Например: rtx 4070 -super price:450..750 -shop:joom',
+      placeholder: 'Например: rtx (4070 | 4070ti) -super price:450..750 -shop:joom',
       autofocus: true,
       style: { height: '44px', fontSize: '15px' },
     });
@@ -349,7 +443,7 @@ export class LvPriceProApp {
         h(
           'div',
           { className: 'lvpp-header-actions' },
-          h('a', { className: 'lvpp-btn', href: otherUrl }, icon('swap'), ` ${otherName}`),
+          h('a', { className: 'lvpp-btn', href: otherUrl, rel: 'noopener noreferrer' }, icon('swap'), ` ${otherName}`),
           h(
             'button',
             { type: 'button', className: 'lvpp-btn', dataset: { action: 'open-compare' } },
@@ -362,7 +456,7 @@ export class LvPriceProApp {
             'button',
             { type: 'button', className: 'lvpp-btn', dataset: { action: 'open-settings' } },
             icon('settings'),
-            ' Настройки / ЧС (',
+            ' Настройки (ЧС: ',
             h('span', { id: 'lvpp-bl-cnt' }, this.settings.blacklistedShops.length),
             ')'
           ),
@@ -446,15 +540,20 @@ export class LvPriceProApp {
     const otherName = this.adapter.id === 'salidzini' ? 'KurPirkt' : 'Salidzini';
 
     const helpOps = [
-      ['"точная фраза"', 'Точная фраза', '"ddr5 6000"'],
-      ['-word', 'Исключить слово', '-sodimm -case'],
-      ['( | )', 'Логическое ИЛИ', '(6000 | 5600)'],
+      ['"ddr5 6000"', 'Точная фраза', '"ddr5 6000"'],
+      ['-sodimm', 'Исключить слово', '-sodimm -case'],
+      ['(6000 | 5600)', 'Логическое ИЛИ', '(6000 | 5600)'],
       ['price:50..300', 'Диапазон цены', 'price:50..300'],
-      ['-shop:', 'Скрыть магазин', '-shop:joom,anete'],
-      ['shop:', 'Только магазины', 'shop:dateks,1a'],
-      ['rating>=4', 'Мин. рейтинг', 'rating>=4'],
+      ['-shop:joom', 'Скрыть магазин', '-shop:joom,anete'],
+      ['shop:dateks,1a', 'Только магазины', 'shop:dateks,1a'],
+      ...(this.adapter.supportsRatings ? [['rating>=4', 'Мин. рейтинг', 'rating>=4']] : []),
       ['/cl3[0-6]/i', 'Регулярное выр.', '/cl3[0-6]/i'],
     ];
+
+    const effectiveSort =
+      !this.adapter.supportsRatings && this.settings.sortBy === 'rating_desc'
+        ? 'price_asc'
+        : this.settings.sortBy;
 
     const header = h(
       'header',
@@ -511,16 +610,16 @@ export class LvPriceProApp {
           ),
           h(
             'button',
-            { type: 'button', className: 'lvpp-btn', dataset: { action: 'open-compare' }, id: 'lvpp-compare-btn' },
+            { type: 'button', className: 'lvpp-btn', dataset: { action: 'open-compare' }, id: 'lvpp-compare-btn', title: 'Отложенные / Сравнение' },
             icon('star'),
             ' ',
             h('span', { id: 'lvpp-compare-cnt' }, this.settings.pinnedItems.length)
           ),
           h(
             'button',
-            { type: 'button', className: 'lvpp-btn', dataset: { action: 'open-settings' } },
+            { type: 'button', className: 'lvpp-btn', dataset: { action: 'open-settings' }, title: 'Настройки, чёрный список магазинов и правила аксессуаров' },
             icon('settings'),
-            ' ЧС (',
+            ' Настройки (ЧС: ',
             h('span', { id: 'lvpp-bl-cnt' }, this.settings.blacklistedShops.length),
             ')'
           ),
@@ -536,7 +635,7 @@ export class LvPriceProApp {
           ),
           h(
             'button',
-            { type: 'button', className: 'lvpp-btn', dataset: { action: 'disable-overlay' }, title: 'Показать оригинальную страницу' },
+            { type: 'button', className: 'lvpp-btn', dataset: { action: 'disable-overlay' }, title: 'Показать оригинальную страницу сайта' },
             'Оригинал'
           )
         )
@@ -556,7 +655,7 @@ export class LvPriceProApp {
               className: 'lvpp-input',
               id: 'lvpp-local-filter-input',
               value: this.localQuery,
-              placeholder: 'Фильтр выдачи (0 мс): "ddr5" -sodimm (6000 | 5600) price:100..350 -shop:joom',
+              placeholder: 'Фильтр выдачи: "ddr5" -sodimm (6000 | 5600) price:100..350 -shop:joom',
               autocomplete: 'off',
               spellcheck: 'false',
             }),
@@ -579,8 +678,8 @@ export class LvPriceProApp {
           h(
             'div',
             { className: 'lvpp-small lvpp-muted' },
-            h('b', null, 'Операторы фильтра (клик добавит в строку):'),
-            ' поиск сам режет знаки препинания (',
+            h('b', null, 'Операторы фильтра (клик вставит шаблон в строку):'),
+            ' поиск режет знаки препинания (',
             h('code', null, '16GB(2x8GB)/DDR5'),
             ', ',
             h('code', null, '8/256GB'),
@@ -590,6 +689,10 @@ export class LvPriceProApp {
             h('code', null, '8 гб'),
             ' = ',
             h('code', null, '8gb'),
+            ', ',
+            h('code', null, 'usb-c'),
+            ' = ',
+            h('code', null, 'type-c'),
             ' и не путает ',
             h('code', null, '3.5mm'),
             '.'
@@ -610,38 +713,37 @@ export class LvPriceProApp {
       )
     );
 
-    const ratingPanel =
-      this.adapter.id === 'salidzini'
-        ? h(
+    const ratingPanel = this.adapter.supportsRatings
+      ? h(
+          'div',
+          { className: 'lvpp-panel' },
+          h('div', { className: 'lvpp-panel-head' }, h('span', { className: 'lvpp-panel-title' }, 'Рейтинг магазина')),
+          h(
             'div',
-            { className: 'lvpp-panel' },
-            h('div', { className: 'lvpp-panel-head' }, h('span', { className: 'lvpp-panel-title' }, 'Рейтинг магазина')),
-            h(
-              'div',
-              {
-                className: 'lvpp-segmented',
-                id: 'lvpp-rating-seg',
-                style: { width: '100%', justifyContent: 'space-between' },
-              },
-              [
-                [0, 'Все'],
-                [3, '3★+'],
-                [4, '4★+'],
-                [4.5, '4.5★+'],
-              ].map(([val, lbl]) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: `lvpp-seg-btn ${this.settings.minRating === val ? 'is-active' : ''}`,
-                    dataset: { minRating: val },
-                  },
-                  lbl
-                )
+            {
+              className: 'lvpp-segmented',
+              id: 'lvpp-rating-seg',
+              style: { width: '100%', justifyContent: 'space-between' },
+            },
+            [
+              [0, 'Все'],
+              [3, '3★+'],
+              [4, '4★+'],
+              [4.5, '4.5★+'],
+            ].map(([val, lbl]) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: `lvpp-seg-btn ${this.settings.minRating === val ? 'is-active' : ''}`,
+                  dataset: { minRating: val },
+                },
+                lbl
               )
             )
           )
-        : null;
+        )
+      : null;
 
     const sidebar = h(
       'aside',
@@ -672,10 +774,19 @@ export class LvPriceProApp {
             className: 'lvpp-num-input',
             id: 'lvpp-price-min',
             value: this.priceMin != null ? String(this.priceMin) : '',
-            placeholder: 'От €',
+            placeholder: 'От € (Enter ↵)',
+            title: 'Мин. цена (Enter — загрузить с сервера от этой цены)',
           }),
           h('span', { className: 'lvpp-muted' }, '–'),
-          h('input', { type: 'number', step: 'any', min: '0', className: 'lvpp-num-input', id: 'lvpp-price-max', placeholder: 'До €' })
+          h('input', {
+            type: 'number',
+            step: 'any',
+            min: '0',
+            className: 'lvpp-num-input',
+            id: 'lvpp-price-max',
+            value: this.priceMax != null ? String(this.priceMax) : '',
+            placeholder: 'До €',
+          })
         ),
         h('div', { id: 'lvpp-server-price-mount' })
       ),
@@ -689,7 +800,13 @@ export class LvPriceProApp {
           h('span', { className: 'lvpp-panel-title' }, 'Кто в выдаче (', h('span', { id: 'lvpp-shop-cnt' }, '0'), ')'),
           h('button', { type: 'button', className: 'lvpp-link-btn', id: 'lvpp-shops-reset', style: { display: 'none' } }, 'Сброс')
         ),
-        h('input', { type: 'text', className: 'lvpp-shop-search', id: 'lvpp-shop-search', placeholder: 'Найти магазин...' }),
+        h('input', {
+          type: 'text',
+          className: 'lvpp-shop-search',
+          id: 'lvpp-shop-search',
+          value: this.shopSearch,
+          placeholder: 'Найти магазин...',
+        }),
         h('div', { className: 'lvpp-small lvpp-muted', style: { marginBottom: '6px' } }, 'Клик — только он · 👁 скрыть · ⊘ вечный ЧС'),
         h('div', { className: 'lvpp-shop-list', id: 'lvpp-shop-list-mount' })
       )
@@ -711,13 +828,13 @@ export class LvPriceProApp {
       ['price_asc', 'Цена ↑'],
       ['price_desc', 'Цена ↓'],
       ['relevance', 'Релевантность'],
-      ...(this.adapter.id === 'salidzini' ? [['rating_desc', 'Рейтинг ↓']] : []),
+      ...(this.adapter.supportsRatings ? [['rating_desc', 'Рейтинг ↓']] : []),
       ['shop_asc', 'Магазин A–Z'],
     ];
     const sortSelect = h(
       'select',
       { className: 'lvpp-select', id: 'lvpp-sort-select', title: 'Сортировка' },
-      sortOptions.map(([v, lbl]) => h('option', { value: v, selected: this.settings.sortBy === v }, lbl))
+      sortOptions.map(([v, lbl]) => h('option', { value: v, selected: effectiveSort === v }, lbl))
     );
 
     const mainSection = h(
@@ -733,7 +850,8 @@ export class LvPriceProApp {
             'button',
             { type: 'button', className: 'lvpp-btn lvpp-btn-sm lvpp-mobile-filter-btn', id: 'lvpp-mobile-filter-btn' },
             icon('filter'),
-            ' Магазины и цена'
+            ' Магазины и цена',
+            h('span', { id: 'lvpp-mobile-filter-cnt' })
           ),
           h('div', { className: 'lvpp-stats-line', id: 'lvpp-stats-line' }),
           h('div', {
@@ -776,6 +894,7 @@ export class LvPriceProApp {
         ),
         h('div', { className: 'lvpp-progress-bar', id: 'lvpp-progress-bar' }, h('div', { className: 'lvpp-progress-fill', id: 'lvpp-progress-fill' }))
       ),
+      h('div', { id: 'lvpp-active-filters-mount' }),
       h('div', { id: 'lvpp-fetch-warning-mount' }),
       h('div', { id: 'lvpp-junk-banner-mount' }),
       h('div', { id: 'lvpp-pagination-top' }),
@@ -798,6 +917,26 @@ export class LvPriceProApp {
     this.bindCommonHeaderEvents();
     this.bindResultsShellEvents();
     this.bindModalEvents();
+  }
+
+  syncShellControls() {
+    const pp = this.shadow.getElementById('lvpp-perpage-select');
+    if (pp) pp.value = String(this.settings.perPage);
+    const sortEl = this.shadow.getElementById('lvpp-sort-select');
+    if (sortEl) {
+      const effSort = !this.adapter.supportsRatings && this.settings.sortBy === 'rating_desc'
+        ? 'price_asc'
+        : this.settings.sortBy;
+      sortEl.value = effSort;
+    }
+    this.shadow.querySelectorAll('#lvpp-view-seg .lvpp-seg-btn').forEach((b) => {
+      b.classList.toggle('is-active', b.getAttribute('data-view') === this.settings.viewMode);
+    });
+    this.shadow.querySelectorAll('#lvpp-rating-seg .lvpp-seg-btn').forEach((b) => {
+      b.classList.toggle('is-active', Number(b.getAttribute('data-min-rating')) === this.settings.minRating);
+    });
+    const themeBtn = this.shadow.querySelector('[data-action="toggle-theme"]');
+    if (themeBtn) mountChildren(themeBtn, icon(this.settings.theme === 'dark' ? 'sun' : 'moon'));
   }
 
   createModalsNodes() {
@@ -882,22 +1021,25 @@ export class LvPriceProApp {
     });
 
     this.shadow.querySelector('[data-action="jump-other-site"]')?.addEventListener('click', () => {
-      const q = mainInput?.value?.trim() || this.baseQuery;
-      const hash = encodeHashFilter(this.localQuery);
-      const minP = this.priceMin || extractMinPriceFromQuery(this.localQuery) || this.serverMinPrice;
-      const url = this.adapter.buildCrossSiteUrl(extractUpstreamQuery(q) || q, hash, minP);
-      if (this.localQuery) {
-        try {
-          window.sessionStorage.setItem(HANDOFF_KEY, JSON.stringify({ filter: this.localQuery, ts: Date.now() }));
-        } catch {
-          // ignore
-        }
-      }
-      window.open(url, '_blank', 'noopener');
+      const typed = mainInput?.value?.trim() || this.baseQuery;
+      const parsedTyped = parseQuery(typed);
+      const effectiveFilter = parsedTyped.hasOperators ? typed : this.localQuery;
+      const upstream = extractUpstreamQuery(typed) || this.baseQuery;
+      const hash = encodeHashFilter(effectiveFilter);
+      const minP = this.priceMin || extractMinPriceFromQuery(effectiveFilter) || this.serverMinPrice;
+      const url = this.adapter.buildCrossSiteUrl(upstream, hash, minP);
+      window.open(url, '_blank', 'noopener,noreferrer');
     });
 
     this.shadow.querySelector('[data-action="save-search"]')?.addEventListener('click', async () => {
-      const full = [this.baseQuery, this.localQuery].filter(Boolean).join(' ').trim();
+      const baseClean = (this.baseQuery || '').trim();
+      const localClean = (this.localQuery || '').trim();
+      let full = baseClean;
+      if (localClean) {
+        full = localClean.toLowerCase().includes(baseClean.toLowerCase())
+          ? localClean
+          : `${baseClean} ${localClean}`.trim();
+      }
       if (!full) return;
       if (!this.settings.savedSearches.includes(full)) {
         this.settings.savedSearches.unshift(full);
@@ -909,25 +1051,25 @@ export class LvPriceProApp {
       }
     });
 
-    // Live instant local filter (0 ms)
+    // Debounced instant local filter + debounced hash sync
     const localInput = this.shadow.getElementById('lvpp-local-filter-input');
     const localClear = this.shadow.getElementById('lvpp-local-filter-clear');
     localInput?.addEventListener('input', () => {
       this.localQuery = localInput.value;
       this.currentPage = 1;
-      writeHashFilter(this.localQuery);
-      this.refreshView();
+      this.scheduleWriteHash(this.localQuery);
+      this.scheduleRefresh();
     });
     localClear?.addEventListener('click', () => {
       this.localQuery = '';
       localInput.value = '';
       this.currentPage = 1;
-      writeHashFilter('');
+      this.scheduleWriteHash('');
       this.refreshView();
       localInput.focus();
     });
 
-    // Operator help panel
+    // Operator help panel: insert template and highlight it for immediate overwrite (don't nuke results!)
     const helpBtn = this.shadow.getElementById('lvpp-help-toggle');
     const helpPanel = this.shadow.getElementById('lvpp-help-panel');
     helpBtn?.addEventListener('click', () => {
@@ -938,33 +1080,61 @@ export class LvPriceProApp {
       if (!btn || !localInput) return;
       const op = btn.getAttribute('data-insert-op');
       const cur = localInput.value.trim();
+      const startPos = cur ? cur.length + 1 : 0;
       localInput.value = cur ? `${cur} ${op}` : op;
-      this.localQuery = localInput.value;
-      this.currentPage = 1;
-      writeHashFilter(this.localQuery);
-      this.refreshView();
       localInput.focus();
+      try {
+        localInput.setSelectionRange(startPos, localInput.value.length);
+      } catch {
+        // ignore
+      }
+      helpPanel.classList.remove('is-open');
     });
+
+    // Mobile filter drawer helpers
+    const sidebar = this.shadow.getElementById('lvpp-sidebar');
+    const drawerBg = this.shadow.getElementById('lvpp-drawer-backdrop');
+    const toggleDrawer = (open) => {
+      sidebar?.classList.toggle('is-drawer-open', open);
+      drawerBg?.classList.toggle('is-open', open);
+    };
+    this.shadow.getElementById('lvpp-mobile-filter-btn')?.addEventListener('click', () => toggleDrawer(true));
+    this.shadow.getElementById('lvpp-drawer-close-btn')?.addEventListener('click', () => toggleDrawer(false));
+    drawerBg?.addEventListener('click', () => toggleDrawer(false));
 
     // Price inputs & reset
     const pMin = this.shadow.getElementById('lvpp-price-min');
     const pMax = this.shadow.getElementById('lvpp-price-max');
     const onPriceChange = () => {
-      const minV = pMin.value.trim() === '' ? null : Number(pMin.value);
-      const maxV = pMax.value.trim() === '' ? null : Number(pMax.value);
-      this.priceMin = Number.isFinite(minV) ? minV : null;
-      this.priceMax = Number.isFinite(maxV) ? maxV : null;
+      const minRaw = pMin.value.trim();
+      const maxRaw = pMax.value.trim();
+      const minV = minRaw === '' ? null : Number(minRaw);
+      const maxV = maxRaw === '' ? null : Number(maxRaw);
+      this.priceMin = minV != null && Number.isFinite(minV) && minV >= 0 ? minV : null;
+      this.priceMax = maxV != null && Number.isFinite(maxV) && maxV >= 0 ? maxV : null;
       this.currentPage = 1;
-      this.refreshView();
+      this.scheduleRefresh();
     };
     pMin?.addEventListener('input', onPriceChange);
     pMin?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && this.priceMin != null && this.priceMin > 0) {
+      if (e.key === 'Enter') {
         e.preventDefault();
-        this.jumpToServerMinPrice(this.priceMin);
+        toggleDrawer(false);
+        if (this.priceMin != null && this.priceMin >= 1) {
+          this.jumpToServerMinPrice(this.priceMin);
+        } else if (this.priceMin == null && this.serverMinPrice != null) {
+          this.jumpToServerMinPrice(0);
+        }
       }
     });
     pMax?.addEventListener('input', onPriceChange);
+    pMax?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        toggleDrawer(false);
+        this.refreshView();
+      }
+    });
     this.shadow.getElementById('lvpp-price-reset')?.addEventListener('click', () => {
       this.priceMin = null;
       this.priceMax = null;
@@ -984,11 +1154,23 @@ export class LvPriceProApp {
       if (cut) {
         const val = Number(cut.getAttribute('data-val'));
         if (Number.isFinite(val)) {
+          const prevMin = this.priceMin;
           this.priceMin = val;
+          if (this.priceMax != null && this.priceMax < val) {
+            this.priceMax = null;
+            if (pMax) pMax.value = '';
+          }
           if (pMin) pMin.value = String(val);
           this.currentPage = 1;
           this.refreshView();
-          this.showToast(`Отсекли товары дешевле ${val} €`);
+          this.showToast(`Отсекли товары дешевле ${val} €`, {
+            label: 'Отменить',
+            onClick: () => {
+              this.priceMin = prevMin;
+              if (pMin) pMin.value = prevMin != null ? String(prevMin) : '';
+              this.refreshView();
+            },
+          });
         }
         return;
       }
@@ -996,10 +1178,23 @@ export class LvPriceProApp {
       if (bar) {
         const fromVal = Number(bar.getAttribute('data-hist-from'));
         if (Number.isFinite(fromVal)) {
+          const prevMin = this.priceMin;
           this.priceMin = fromVal;
+          if (this.priceMax != null && this.priceMax < fromVal) {
+            this.priceMax = null;
+            if (pMax) pMax.value = '';
+          }
           if (pMin) pMin.value = String(fromVal);
           this.currentPage = 1;
           this.refreshView();
+          this.showToast(`Цена от ${fmtPrice(fromVal)}`, {
+            label: 'Отменить',
+            onClick: () => {
+              this.priceMin = prevMin;
+              if (pMin) pMin.value = prevMin != null ? String(prevMin) : '';
+              this.refreshView();
+            },
+          });
         }
       }
     });
@@ -1010,9 +1205,7 @@ export class LvPriceProApp {
       if (!btn) return;
       this.settings.minRating = Number(btn.getAttribute('data-min-rating')) || 0;
       await this.persistSettings();
-      this.shadow.querySelectorAll('#lvpp-rating-seg .lvpp-seg-btn').forEach((b) => {
-        b.classList.toggle('is-active', Number(b.getAttribute('data-min-rating')) === this.settings.minRating);
-      });
+      this.syncShellControls();
       this.currentPage = 1;
       this.refreshView();
     });
@@ -1035,13 +1228,23 @@ export class LvPriceProApp {
       const onlyBtn = e.target.closest('[data-shop-only]');
       if (onlyBtn) {
         const key = onlyBtn.getAttribute('data-shop-only');
-        if (this.sessionOnlyShops.includes(key)) {
+        const wasOn = this.sessionOnlyShops.includes(key);
+        if (wasOn) {
           this.sessionOnlyShops = this.sessionOnlyShops.filter((s) => s !== key);
         } else {
           this.sessionOnlyShops = [...this.sessionOnlyShops, key];
         }
         this.currentPage = 1;
         this.refreshView();
+        if (!wasOn) {
+          this.showToast(`Показаны только товары из «${key}»`, {
+            label: 'Сбросить',
+            onClick: () => {
+              this.sessionOnlyShops = this.sessionOnlyShops.filter((s) => s !== key);
+              this.refreshView();
+            },
+          });
+        }
         return;
       }
 
@@ -1085,22 +1288,9 @@ export class LvPriceProApp {
       if (!btn) return;
       this.settings.viewMode = btn.getAttribute('data-view');
       await this.persistSettings();
-      this.shadow.querySelectorAll('#lvpp-view-seg .lvpp-seg-btn').forEach((b) => {
-        b.classList.toggle('is-active', b.getAttribute('data-view') === this.settings.viewMode);
-      });
+      this.syncShellControls();
       this.renderResultsList();
     });
-
-    // Mobile filter drawer
-    const sidebar = this.shadow.getElementById('lvpp-sidebar');
-    const drawerBg = this.shadow.getElementById('lvpp-drawer-backdrop');
-    const toggleDrawer = (open) => {
-      sidebar?.classList.toggle('is-drawer-open', open);
-      drawerBg?.classList.toggle('is-open', open);
-    };
-    this.shadow.getElementById('lvpp-mobile-filter-btn')?.addEventListener('click', () => toggleDrawer(true));
-    this.shadow.getElementById('lvpp-drawer-close-btn')?.addEventListener('click', () => toggleDrawer(false));
-    drawerBg?.addEventListener('click', () => toggleDrawer(false));
 
     // Delegated results actions
     this.shadow.getElementById('lvpp-results-mount')?.addEventListener('click', async (e) => {
@@ -1116,7 +1306,7 @@ export class LvPriceProApp {
       if (pinBtn) {
         e.preventDefault();
         e.stopPropagation();
-        await this.togglePinItem(pinBtn.getAttribute('data-pin-id'));
+        await this.togglePinItem(pinBtn.getAttribute('data-pin-id'), pinBtn);
         return;
       }
 
@@ -1124,7 +1314,9 @@ export class LvPriceProApp {
       if (skuBtn) {
         e.preventDefault();
         e.stopPropagation();
-        this.navigateToSearch(skuBtn.getAttribute('data-sku-search'));
+        const sku = skuBtn.getAttribute('data-sku-search');
+        // Open exact SKU search in a new tab so current loaded multi-page results aren't lost!
+        window.open(this.adapter.buildSearchUrl(sku), '_blank', 'noopener,noreferrer');
         return;
       }
 
@@ -1138,25 +1330,41 @@ export class LvPriceProApp {
         return;
       }
 
+      const bypassBl = e.target.closest('[data-action="bypass-blacklist"]');
+      if (bypassBl) {
+        this.bypassBlacklist = true;
+        this.currentPage = 1;
+        this.refreshView();
+        this.showToast('Временно показаны товары из ЧС (только для этого поиска)');
+        return;
+      }
+
       const resetAll = e.target.closest('[data-action="reset-all-filters"]');
       if (resetAll) {
         this.localQuery = '';
         if (localInput) localInput.value = '';
-        writeHashFilter('');
+        this.scheduleWriteHash('');
         this.priceMin = null;
         this.priceMax = null;
         if (pMin) pMin.value = '';
         if (pMax) pMax.value = '';
         this.sessionHiddenShops = [];
         this.sessionOnlyShops = [];
+        this.bypassBlacklist = false;
         this.settings.hideAccessories = false;
         this.settings.hideUsed = false;
         this.settings.onlyTrustedShops = false;
         this.settings.onlyInStock = false;
         this.settings.minRating = 0;
+        this.settings.maxPerShop = 0;
         this.currentPage = 1;
         await this.persistSettings();
-        this.refreshView();
+        this.syncShellControls();
+        if (this.serverMinPrice != null) {
+          await this.jumpToServerMinPrice(0);
+        } else {
+          this.refreshView();
+        }
       }
     });
 
@@ -1201,50 +1409,65 @@ export class LvPriceProApp {
     });
 
     this.shadow.getElementById('lvpp-clear-pinned')?.addEventListener('click', async () => {
+      if (this.settings.pinnedItems.length === 0) return;
+      const backup = this.settings.pinnedItems.map((it) => ({ ...it }));
       this.settings.pinnedItems = [];
-      await this.persistSettings();
       this.updateBadges();
       this.openCompareModal();
       if (this.pageType === 'results') this.renderResultsList();
+      await this.persistSettings();
+      this.showToast(`Удалено отложенных: ${backup.length}`, {
+        label: 'Отменить',
+        onClick: async () => {
+          this.settings.pinnedItems = backup.map((it) => ({ ...it }));
+          this.updateBadges();
+          if (this.shadow.getElementById('lvpp-compare-backdrop')?.classList.contains('is-open')) {
+            this.openCompareModal();
+          }
+          if (this.pageType === 'results') this.renderResultsList();
+          await this.persistSettings();
+          this.updateBadges();
+        },
+      });
     });
   }
 
-  // ==================== MULTI-PAGE & VARIANT LOADING ====================
+  // ==================== MULTI-PAGE, SERVER JUMP & VARIANT LOADING ====================
 
   async startAutoPreload() {
-    const targetPages = Math.min(this.settings.autoLoadPages || 1, this.totalUpstreamPages);
+    const count = Math.max(1, this.settings.autoLoadPages || 1);
     const pages = [];
-    for (let p = 1; p <= targetPages; p++) {
+    // Preload forward starting from initialPageNum (if user landed on ?offset=38 / &page=2, don't unexpectedly re-fetch page 1 when autoLoadPages===1)
+    const endPage = Math.min(this.totalUpstreamPages, this.initialPageNum + count - 1);
+    for (let p = this.initialPageNum; p <= endPage; p++) {
       if (!this.loader.loadedPages.has(p)) pages.push(p);
     }
+
     if (pages.length > 0) {
-      await this.loadUpstreamPages(pages);
+      const res = await this.loadUpstreamPages(pages);
+      if (res?.aborted || res?.stoppedByError || !this.overlayActive) return;
     } else {
       this.renderLoaderControls();
     }
 
-    // Smart Auto-Rescue: if initial preload yielded 0 visible items (e.g. KurPirkt "iphone 18"
-    // where pages 1-4 are 100% €1 cases), automatically punch through the junk wall!
     await this.maybeAutoRescueEmpty();
   }
 
   async maybeAutoRescueEmpty() {
-    if (this.autoRescued || this.pageType !== 'results' || !this.lastPipeline) return;
+    if (this.autoRescued || !this.overlayActive || this.pageType !== 'results' || !this.lastPipeline) return;
     const st = this.lastPipeline.stats;
     if (st.totalVisible > 0) return;
     this.autoRescued = true;
 
     const queryMin = extractMinPriceFromQuery(this.localQuery);
-    const desiredMin = Math.max(this.priceMin || 0, queryMin || 0);
+    const desiredMin = Math.floor(Math.max(this.priceMin || 0, queryMin || 0));
 
-    // 1. User asked for a min price above what's loaded -> jump directly on server!
-    if (desiredMin > 0 && (st.loadedMaxPrice == null || desiredMin > st.loadedMaxPrice) && desiredMin !== this.serverMinPrice) {
+    if (desiredMin >= 1 && (st.loadedMaxPrice == null || desiredMin > st.loadedMaxPrice) && desiredMin !== this.serverMinPrice) {
       this.showToast(`На первых страницах цены ниже ${desiredMin} € — загружаем с сервера от ${desiredMin} €...`);
       await this.jumpToServerMinPrice(desiredMin);
       return;
     }
 
-    // 2. Site reports a real product floor (KurPirkt lowPrice) way above loaded cheap accessories -> jump!
     if (
       this.siteLowPrice != null &&
       this.siteLowPrice >= 40 &&
@@ -1257,71 +1480,82 @@ export class LvPriceProApp {
       return;
     }
 
-    // 3. Otherwise dig up to 4 more pages stopping early as soon as results appear
-    await this.digUntilFound(4, 10);
+    // Only auto-dig if user isn't blocked solely by minRating/blacklist/local error
+    if (st.blacklistedCount === 0 && st.ratingFilteredCount === 0) {
+      await this.digUntilFound(4, 10);
+    }
   }
 
   /**
-   * Switch upstream URL to server-side minimum price (?p1=X on KurPirkt / ?cn=X on Salidzini)
-   * and fetch pages starting directly at that price without full page reload.
+   * Atomic server-side min-price jump (?p1=X / ?cn=X):
+   * Fetches page 1 FIRST before mutating URL, history, or rawItems so failures leave state intact!
    */
-  async jumpToServerMinPrice(minPrice) {
+  async jumpToServerMinPrice(minPrice, { pushHistory = true } = {}) {
     if (!this.adapter.buildServerMinPriceUrl) return;
-    const cleanMin = minPrice != null && Number(minPrice) > 0 ? Math.floor(Number(minPrice)) : null;
+    const cleanMin = minPrice != null && Number(minPrice) >= 1 ? Math.floor(Number(minPrice)) : null;
     const newUrl = this.adapter.buildServerMinPriceUrl(cleanMin, this.urlObj);
-
-    this.urlObj = new URL(newUrl);
-    this.serverMinPrice = cleanMin;
-    this.priceMin = cleanMin;
-    const pMinEl = this.shadow.getElementById('lvpp-price-min');
-    if (pMinEl) pMinEl.value = cleanMin != null ? String(cleanMin) : '';
-    this.currentPage = 1;
-
-    // Reflect updated URL in browser bar (preserving local #lvpp=... filter hash)
-    try {
-      const hash = encodeHashFilter(this.localQuery);
-      window.history.replaceState(null, '', hash ? `${newUrl}#${hash}` : newUrl);
-    } catch {
-      // ignore
-    }
-
-    this.loader.setBaseUrl(newUrl);
 
     const bar = this.shadow.getElementById('lvpp-progress-bar');
     const fill = this.shadow.getElementById('lvpp-progress-fill');
     bar?.classList.add('is-active');
-
-    let newTotalPages = 1;
-    this.serverPageCapReached = false;
+    if (fill) fill.style.width = '25%';
     this.fetchWarning = null;
     this.renderFetchWarning();
-    // Step 1: Fetch page 1 at new server min price
-    const step1 = await this.loader.loadPages(
-      [1],
-      (parsed) => {
-        if (parsed.items?.length) {
-          this.rawItems.push(...parsed.items);
-        }
-        newTotalPages = parsed.totalPages || 1;
-        this.totalUpstreamPages = newTotalPages;
-        if (parsed.totalItems) this.totalUpstreamItems = parsed.totalItems;
-        this.refreshView();
-      },
-      (prog) => {
+
+    const step1 = await this.loader.fetchSingleUrl(
+      newUrl,
+      () => {
         this.loadStatus = cleanMin ? `Загрузка с сервера от ${cleanMin} €...` : 'Загрузка с сервера...';
-        if (fill) fill.style.width = `${Math.max(25, Math.round((prog.current / Math.max(1, prog.total)) * 50))}%`;
         this.renderLoaderControls();
       },
       (err) => this.handleFetchError(err)
     );
 
-    // Step 2: Fetch up to 2 extra pages at this server min price if available
-    const extraCount = step1?.stoppedByError ? 1 : Math.min(newTotalPages, Math.max(2, Math.min(3, this.settings.autoLoadPages || 3)));
+    if (step1.aborted || step1.stoppedByError || !step1.parsed || !this.overlayActive) {
+      if (!this.loader.isLoading) {
+        bar?.classList.remove('is-active');
+        this.loadStatus = '';
+        this.renderLoaderControls();
+      }
+      return;
+    }
+
+    // Commit atomically ONLY after page 1 succeeded!
+    this.urlObj = new URL(step1.finalUrl || newUrl);
+    this.initialPageNum = 1;
+    this.serverMinPrice = cleanMin;
+    this.priceMin = cleanMin;
+    const pMinEl = this.shadow.getElementById('lvpp-price-min');
+    if (pMinEl) pMinEl.value = cleanMin != null ? String(cleanMin) : '';
+    this.currentPage = 1;
+    this.serverPageCapReached = false;
+
+    try {
+      const hash = encodeHashFilter(this.localQuery);
+      const targetHref = hash ? `${newUrl}#${hash}` : newUrl;
+      if (pushHistory) window.history.pushState({ lvppServerMin: cleanMin }, '', targetHref);
+      else window.history.replaceState({ lvppServerMin: cleanMin }, '', targetHref);
+    } catch {
+      // ignore
+    }
+
+    this.loader.setBaseUrl(this.urlObj.href);
+    this.loader.markPageLoaded(1);
+    this.replaceRawItems(step1.parsed.items || []);
+    this.totalUpstreamPages = Math.max(1, step1.parsed.totalPages || 1);
+    if (step1.parsed.totalItems) this.totalUpstreamItems = step1.parsed.totalItems;
+    if (step1.parsed.siteLowPrice != null) this.siteLowPrice = step1.parsed.siteLowPrice;
+    if (step1.parsed.siteHighPrice != null) this.siteHighPrice = step1.parsed.siteHighPrice;
+    this.refreshView();
+
+    // Respect autoLoadPages === 1; otherwise fetch up to 2 extra pages at the new server floor
+    const desiredTotal = Math.min(this.totalUpstreamPages, Math.max(1, Math.min(3, this.settings.autoLoadPages || 1)));
     const morePages = [];
-    for (let p = 2; p <= extraCount; p++) morePages.push(p);
+    for (let p = 2; p <= desiredTotal; p++) morePages.push(p);
+
     if (morePages.length > 0) {
       await this.loadUpstreamPages(morePages);
-    } else {
+    } else if (!this.loader.isLoading) {
       bar?.classList.remove('is-active');
       this.loadStatus = '';
       this.renderLoaderControls();
@@ -1329,8 +1563,7 @@ export class LvPriceProApp {
   }
 
   /**
-   * Auto-dig forward through remaining upstream pages until at least `targetVisible`
-   * matching items survive active filters (or `maxExtraPages` pages are scanned).
+   * Auto-dig forward with polite 320ms delay, stopping immediately on abort, error, or targetVisible reached.
    */
   async digUntilFound(maxExtraPages = 6, targetVisible = 15) {
     const remaining = [];
@@ -1343,34 +1576,36 @@ export class LvPriceProApp {
     const bar = this.shadow.getElementById('lvpp-progress-bar');
     const fill = this.shadow.getElementById('lvpp-progress-fill');
     bar?.classList.add('is-active');
+    this.fetchWarning = null;
+    this.renderFetchWarning();
 
-    let scanned = 0;
-    for (const pageNum of batch) {
-      const res = await this.loader.loadPages(
-        [pageNum],
-        (parsed) => {
-          if (parsed.items?.length) this.rawItems.push(...parsed.items);
-          if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) this.totalUpstreamPages = parsed.totalPages;
-          this.refreshView();
-        },
-        () => {
-          this.loadStatus = `Ищем дальше: стр. ${pageNum} (${scanned + 1}/${batch.length})...`;
-          if (fill) fill.style.width = `${Math.round(((scanned + 1) / batch.length) * 100)}%`;
-          this.renderLoaderControls();
-        },
-        (err) => this.handleFetchError(err)
-      );
-      if (res?.stoppedByError || res?.reachedEnd) break;
-      scanned++;
-      if ((this.lastPipeline?.stats?.totalVisible || 0) >= targetVisible) {
-        this.showToast(`Нашли ${this.lastPipeline.stats.totalVisible} товаров на стр. ${pageNum}!`);
-        break;
-      }
+    await this.loader.loadPages(
+      batch,
+      (parsed, pageNum) => {
+        if (parsed.items?.length) this.appendRawItems(parsed.items);
+        if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) {
+          this.totalUpstreamPages = parsed.totalPages;
+        }
+        this.refreshView();
+        if ((this.lastPipeline?.stats?.totalVisible || 0) >= targetVisible) {
+          this.showToast(`Нашли ${this.lastPipeline.stats.totalVisible} товаров на стр. ${pageNum}!`);
+          return true; // signal early stop
+        }
+        return false;
+      },
+      (prog) => {
+        this.loadStatus = `Ищем дальше: стр. ${prog.pageNum} (${prog.current}/${prog.total})...`;
+        if (fill) fill.style.width = `${Math.round((prog.current / Math.max(1, prog.total)) * 100)}%`;
+        this.renderLoaderControls();
+      },
+      (err) => this.handleFetchError(err)
+    );
+
+    if (!this.loader.isLoading) {
+      bar?.classList.remove('is-active');
+      this.loadStatus = '';
+      this.renderLoaderControls();
     }
-
-    bar?.classList.remove('is-active');
-    this.loadStatus = '';
-    this.renderLoaderControls();
   }
 
   computePriceJumpSuggestions() {
@@ -1427,9 +1662,9 @@ export class LvPriceProApp {
       ? `🛡 Сайт запросил проверку безопасности / лимит запросов на стр. ${w.pageNum || '?'} (${w.message})`
       : `⚠ ${w.message}`;
     const hint = isChallenge
-      ? 'Фоновая подгрузка остановлена. Открой страницу в новой вкладке, пройди проверку (аддон её не скроет), затем нажми «Повторить».'
+      ? 'Фоновая подгрузка остановлена. 1) Открой страницу в новой вкладке и пройди проверку (аддон её не скроет) → 2) Вернись сюда и нажми «Повторить».'
       : w.isPageCap
-        ? 'Дальше сайт больше не отдаёт товары. Используй фильтр «От € с сервера», чтобы пропустить дешёвые страницы и увидеть дорогие товары.'
+        ? 'Дальше сайт больше не отдаёт товары. Используй фильтр «От € с сервера», чтобы пропустить дешёвые страницы.'
         : 'Попробуй чуть позже или открой страницу напрямую.';
 
     mountChildren(
@@ -1449,7 +1684,7 @@ export class LvPriceProApp {
                   style: { height: '28px' },
                   href: w.url,
                   target: '_blank',
-                  rel: 'noopener',
+                  rel: 'noopener noreferrer',
                 },
                 `Открыть стр. ${w.pageNum || ''} ↗`
               )
@@ -1494,11 +1729,11 @@ export class LvPriceProApp {
     this.fetchWarning = null;
     this.renderFetchWarning();
 
-    await this.loader.loadPages(
+    const res = await this.loader.loadPages(
       pageNumbers,
       (parsed) => {
         if (parsed.items?.length) {
-          this.rawItems.push(...parsed.items);
+          this.appendRawItems(parsed.items);
         }
         if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) {
           this.totalUpstreamPages = parsed.totalPages;
@@ -1511,61 +1746,73 @@ export class LvPriceProApp {
       (prog) => {
         this.loadStatus = prog.status || '';
         const pct = prog.total > 0 ? Math.round((prog.current / prog.total) * 100) : 100;
-        this.loadProgress = pct;
         if (fill) fill.style.width = `${pct}%`;
         this.renderLoaderControls();
       },
       (err) => this.handleFetchError(err)
     );
 
-    bar?.classList.remove('is-active');
-    this.loadStatus = '';
-    this.renderLoaderControls();
+    if (!this.loader.isLoading) {
+      bar?.classList.remove('is-active');
+      this.loadStatus = '';
+      this.renderLoaderControls();
+    }
+    return res;
   }
 
   async fetchSmartVariants() {
-    const btn = this.shadow.getElementById('lvpp-variants-btn');
-    if (btn) btn.disabled = true;
+    if (this.isFetchingVariants) return;
+    this.isFetchingVariants = true;
+    this.renderQuickChips();
+
     const bar = this.shadow.getElementById('lvpp-progress-bar');
     const fill = this.shadow.getElementById('lvpp-progress-fill');
     bar?.classList.add('is-active');
+    this.fetchWarning = null;
+    this.renderFetchWarning();
 
     const res = await this.loader.loadQueryVariants(
       this.baseQuery,
       (parsed) => {
         if (parsed.items?.length) {
-          this.rawItems.push(...parsed.items);
+          this.appendRawItems(parsed.items);
           this.refreshView();
         }
       },
       (prog) => {
         this.loadStatus = prog.status || '';
-        const pct = prog.total > 0 ? Math.round((prog.current / prog.total) * 100) : 100;
+        const pct = prog.total > 0 ? Math.round((prog.current / Math.max(1, prog.total)) * 100) : 100;
         if (fill) fill.style.width = `${pct}%`;
         this.renderLoaderControls();
-      }
+      },
+      (err) => this.handleFetchError(err),
+      this.serverMinPrice
     );
 
-    bar?.classList.remove('is-active');
-    this.loadStatus = '';
+    this.isFetchingVariants = false;
+    if (!this.loader.isLoading) {
+      bar?.classList.remove('is-active');
+      this.loadStatus = '';
+      this.renderLoaderControls();
+    }
     if (res.variants.length > 0) {
       this.variantsFetched.push(...res.variants);
       this.showToast(`Добрали варианты: ${res.variants.map((v) => `«${v}»`).join(', ')}`);
-      this.renderQuickChips();
-    } else {
+    } else if (!res.stoppedByError && !res.aborted) {
       this.showToast('Все варианты уже загружены');
     }
-    this.renderLoaderControls();
+    this.renderQuickChips();
   }
 
   // ==================== PIPELINE & PARTIAL RENDERERS ====================
 
   refreshView() {
-    if (this.pageType !== 'results') return;
+    if (this.pageType !== 'results' || !this.overlayActive) return;
 
     this.lastPipeline = applyPipeline(this.rawItems, {
       localQuery: this.localQuery,
       baseQuery: this.baseQuery,
+      siteSupportsRatings: Boolean(this.adapter.supportsRatings),
       hideSponsored: this.settings.hideSponsored,
       hideAccessories: this.settings.hideAccessories,
       hideUsed: this.settings.hideUsed,
@@ -1577,7 +1824,7 @@ export class LvPriceProApp {
       minRating: this.settings.minRating,
       priceMin: this.priceMin,
       priceMax: this.priceMax,
-      blacklistedShops: this.settings.blacklistedShops,
+      blacklistedShops: this.bypassBlacklist ? [] : this.settings.blacklistedShops,
       trustedShops: this.settings.trustedShops,
       sessionHiddenShops: this.sessionHiddenShops,
       sessionOnlyShops: this.sessionOnlyShops,
@@ -1589,6 +1836,7 @@ export class LvPriceProApp {
     });
 
     this.renderQuickChips();
+    this.renderActiveFilters();
     this.renderHistogram();
     this.renderServerPriceControl();
     this.renderJunkBanner();
@@ -1596,8 +1844,90 @@ export class LvPriceProApp {
     this.renderToolbarStats();
     this.renderLoaderControls();
     this.renderResultsList();
-    this.renderRelated();
     this.updateBadges();
+  }
+
+  renderActiveFilters() {
+    const mount = this.shadow.getElementById('lvpp-active-filters-mount');
+    const mobileCnt = this.shadow.getElementById('lvpp-mobile-filter-cnt');
+    if (!mount || !this.lastPipeline) return;
+
+    const pills = [];
+    const addPill = (label, onRemove) => {
+      pills.push(
+        h(
+          'span',
+          { className: 'lvpp-active-pill' },
+          label,
+          h('button', { type: 'button', title: 'Убрать фильтр', onClick: onRemove }, '×')
+        )
+      );
+    };
+
+    if (this.serverMinPrice != null) {
+      addPill(`Сервер: от ${this.serverMinPrice} €`, () => this.jumpToServerMinPrice(0));
+    }
+    if (this.priceMin != null && Math.floor(this.priceMin) !== this.serverMinPrice) {
+      addPill(`От ${fmtPrice(this.priceMin)}`, () => {
+        this.priceMin = null;
+        const el = this.shadow.getElementById('lvpp-price-min');
+        if (el) el.value = '';
+        this.currentPage = 1;
+        this.refreshView();
+      });
+    }
+    if (this.priceMax != null) {
+      addPill(`До ${fmtPrice(this.priceMax)}`, () => {
+        this.priceMax = null;
+        const el = this.shadow.getElementById('lvpp-price-max');
+        if (el) el.value = '';
+        this.currentPage = 1;
+        this.refreshView();
+      });
+    }
+    if (this.adapter.supportsRatings && this.settings.minRating > 0) {
+      addPill(`Рейтинг ${this.settings.minRating}★+`, async () => {
+        this.settings.minRating = 0;
+        await this.persistSettings();
+        this.syncShellControls();
+        this.currentPage = 1;
+        this.refreshView();
+      });
+    }
+    for (const s of this.sessionOnlyShops) {
+      addPill(`Только: ${s}`, () => {
+        this.sessionOnlyShops = this.sessionOnlyShops.filter((x) => x !== s);
+        this.currentPage = 1;
+        this.refreshView();
+      });
+    }
+    for (const s of this.sessionHiddenShops) {
+      addPill(`Скрыт: ${s}`, () => {
+        this.sessionHiddenShops = this.sessionHiddenShops.filter((x) => x !== s);
+        this.currentPage = 1;
+        this.refreshView();
+      });
+    }
+    if (this.bypassBlacklist) {
+      addPill('ЧС временно выкл.', () => {
+        this.bypassBlacklist = false;
+        this.refreshView();
+      });
+    }
+    for (const warn of this.lastPipeline.queryWarnings || []) {
+      pills.push(h('span', { className: 'lvpp-badge lvpp-badge-amber' }, `⚠ ${warn}`));
+    }
+
+    if (mobileCnt) {
+      mobileCnt.textContent = pills.length > 0 ? ` (${pills.length})` : '';
+    }
+
+    if (pills.length === 0) {
+      mountChildren(mount);
+      return;
+    }
+
+    mountChildren(mount, h('div', { className: 'lvpp-active-filters' }, pills));
   }
 
   renderServerPriceControl() {
@@ -1607,7 +1937,7 @@ export class LvPriceProApp {
     const nodes = [];
     const st = this.lastPipeline.stats;
 
-    if (this.priceMin != null && this.priceMin > 0 && Math.floor(this.priceMin) !== this.serverMinPrice) {
+    if (this.priceMin != null && this.priceMin >= 1 && Math.floor(this.priceMin) !== this.serverMinPrice) {
       const isAboveLoaded = st.loadedMaxPrice != null && this.priceMin > st.loadedMaxPrice;
       nodes.push(
         h(
@@ -1650,7 +1980,6 @@ export class LvPriceProApp {
     if (!mount || !this.lastPipeline) return;
     const st = this.lastPipeline.stats;
 
-    // Show smart jump banner when loaded pages are stuck in cheap accessories well below site's own lowPrice
     const trappedInCheap =
       st.totalVisible > 0 &&
       this.siteLowPrice != null &&
@@ -1720,7 +2049,7 @@ export class LvPriceProApp {
         title: 'Лимит товаров от одного магазина (схлопывает спам)',
       },
       [
-        [0, 'От магаза: все'],
+        [0, 'На магазин: все'],
         [1, 'Макс. 1 / магаз'],
         [2, 'Макс. 2 / магаз'],
         [3, 'Макс. 3 / магаз'],
@@ -1735,17 +2064,22 @@ export class LvPriceProApp {
               type: 'button',
               className: `lvpp-chip ${this.variantsFetched.length ? 'is-on' : ''}`,
               id: 'lvpp-variants-btn',
-              title: 'Подгрузить варианты слитного/раздельного написания (например 8gb + 8 gb)',
+              disabled: this.isFetchingVariants,
+              title: 'Подгрузить варианты слитного/раздельного написания (например 8gb + 8 gb, rtx 4070 + rtx4070)',
             },
             icon('sparkles'),
-            this.variantsFetched.length ? ` Варианты (+${this.variantsFetched.length})` : ' Добор вариантов'
+            this.isFetchingVariants
+              ? ' Добор...'
+              : this.variantsFetched.length
+                ? ` Варианты (+${this.variantsFetched.length})`
+                : ' Добор вариантов'
           )
         : null;
 
     mountChildren(
       mount,
       makeChip('hideSponsored', 'Без рекламы', 'Скрыть рекламные карточки (Reklama / Ieskaties)', st.sponsoredCount),
-      makeChip('hideAccessories', 'Без аксессуаров', 'Скрыть чехлы, стёкла, кабели и аксессуары (LV/EN/RU)', st.accessoryCount),
+      makeChip('hideAccessories', 'Без аксессуаров', 'Скрыть чехлы, стёкла, кабели и аксессуары (настраивается в Настройках)', st.accessoryCount),
       makeChip('hideUsed', 'Без б/у', 'Скрыть б/у и восстановленные товары (Lietots)', st.usedCount),
       makeChip('onlyInStock', 'В наличии', 'Только товары с указанным наличием'),
       makeChip('onlyTrustedShops', 'Только LV топ', 'Только проверенные LV-магазины из списка доверенных'),
@@ -1783,6 +2117,7 @@ export class LvPriceProApp {
       : allShops;
 
     const sorted = [...filtered].sort((a, b) => {
+      if (a.isSessionOnly !== b.isSessionOnly) return a.isSessionOnly ? -1 : 1;
       if (a.isBlacklisted !== b.isBlacklisted) return a.isBlacklisted ? 1 : -1;
       return b.count - a.count || a.shop.localeCompare(b.shop);
     });
@@ -1801,6 +2136,7 @@ export class LvPriceProApp {
       ]
         .filter(Boolean)
         .join(' ');
+      const priceHint = Number.isFinite(s.minPrice) ? ` (от ${fmtPrice(s.minPrice)})` : '';
       return h(
         'div',
         { className: rowCls },
@@ -1810,7 +2146,7 @@ export class LvPriceProApp {
             type: 'button',
             className: 'lvpp-shop-name',
             dataset: { shopOnly: s.shopKey },
-            title: `${s.shop} (от ${fmtPrice(s.minPrice)}) — клик: показать только его`,
+            title: `${s.shop}${priceHint} — клик: показать только его`,
           },
           s.shop
         ),
@@ -1841,11 +2177,19 @@ export class LvPriceProApp {
     mountChildren(mount, rows);
   }
 
+  getLoadedPagesInRangeCount() {
+    let cnt = 0;
+    for (const p of this.loader.loadedPages) {
+      if (p >= 1 && p <= this.totalUpstreamPages) cnt++;
+    }
+    return cnt;
+  }
+
   renderToolbarStats() {
     const el = this.shadow.getElementById('lvpp-stats-line');
     if (!el || !this.lastPipeline) return;
     const st = this.lastPipeline.stats;
-    const loadedPagesCount = this.loader.loadedPages.size;
+    const loadedPagesCount = this.getLoadedPagesInRangeCount();
 
     const detailNodes = [
       `стр. ${loadedPagesCount}/${this.totalUpstreamPages}`,
@@ -1866,9 +2210,13 @@ export class LvPriceProApp {
     const wrap = this.shadow.getElementById('lvpp-loader-controls');
     if (!wrap) return;
 
-    const remaining = [];
-    for (let p = 1; p <= this.totalUpstreamPages; p++) {
-      if (!this.loader.loadedPages.has(p)) remaining.push(p);
+    const remainingForward = [];
+    for (let p = this.initialPageNum; p <= this.totalUpstreamPages; p++) {
+      if (!this.loader.loadedPages.has(p)) remainingForward.push(p);
+    }
+    const missingEarlier = [];
+    for (let p = 1; p < this.initialPageNum; p++) {
+      if (!this.loader.loadedPages.has(p)) missingEarlier.push(p);
     }
 
     if (this.loader.isLoading) {
@@ -1884,6 +2232,7 @@ export class LvPriceProApp {
             onClick: () => {
               this.loader.abort();
               this.shadow.getElementById('lvpp-progress-bar')?.classList.remove('is-active');
+              this.loadStatus = '';
               this.renderLoaderControls();
             },
           },
@@ -1893,6 +2242,7 @@ export class LvPriceProApp {
       return;
     }
 
+    const remaining = remainingForward.length > 0 ? remainingForward : missingEarlier;
     if (remaining.length === 0) {
       mountChildren(wrap, h('span', { className: 'lvpp-badge lvpp-badge-green' }, 'Все стр. загружены'));
       return;
@@ -1902,6 +2252,18 @@ export class LvPriceProApp {
     const maxAll = remaining.slice(0, 6);
     mountChildren(
       wrap,
+      missingEarlier.length > 0 && remainingForward.length > 0
+        ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'lvpp-btn lvpp-btn-sm',
+              title: 'Загрузить пропущенные первые страницы',
+              onClick: () => this.loadUpstreamPages(missingEarlier.slice(0, 3)),
+            },
+            '« С 1-й стр.'
+          )
+        : null,
       h(
         'button',
         {
@@ -1935,6 +2297,9 @@ export class LvPriceProApp {
     const pagBot = this.shadow.getElementById('lvpp-pagination-bottom');
     if (!mount || !this.lastPipeline) return;
 
+    // Close any open hover-zoom popover before replacing DOM nodes (prevents stuck detached popovers)
+    this.zoom?.hidePopover();
+
     const items = this.lastPipeline.items;
     const perPage = this.settings.perPage;
     const totalPages = perPage > 0 ? Math.max(1, Math.ceil(items.length / perPage)) : 1;
@@ -1946,13 +2311,18 @@ export class LvPriceProApp {
 
     if (items.length === 0) {
       const st = this.lastPipeline.stats;
-      const remainingCount = Math.max(0, this.totalUpstreamPages - this.loader.loadedPages.size);
+      const remainingCount = Math.max(0, this.totalUpstreamPages - this.getLoadedPagesInRangeCount());
       const reasons = [];
       if (st.sponsoredCount) reasons.push(`реклама: ${st.sponsoredCount}`);
       if (st.accessoryCount) reasons.push(`аксессуары: ${st.accessoryCount}`);
       if (st.usedCount) reasons.push(`б/у: ${st.usedCount}`);
+      if (st.stockFilteredCount) reasons.push(`нет в наличии: ${st.stockFilteredCount}`);
+      if (st.ratingFilteredCount) reasons.push(`рейтинг: ${st.ratingFilteredCount}`);
       if (st.blacklistedCount) reasons.push(`ЧС: ${st.blacklistedCount}`);
-      if (st.localQueryFilteredCount) reasons.push(`фильтр: ${st.localQueryFilteredCount}`);
+      if (st.trustedFilteredCount) reasons.push(`только LV топ: ${st.trustedFilteredCount}`);
+      if (st.sessionShopFilteredCount) reasons.push(`выбор магазинов: ${st.sessionShopFilteredCount}`);
+      if (st.priceFilteredCount) reasons.push(`цена: ${st.priceFilteredCount}`);
+      if (st.localQueryFilteredCount) reasons.push(`текстовый фильтр: ${st.localQueryFilteredCount}`);
 
       const loadedPriceInfo =
         st.loadedMinPrice != null && st.loadedMaxPrice != null
@@ -1960,10 +2330,10 @@ export class LvPriceProApp {
           : '';
 
       const queryMin = extractMinPriceFromQuery(this.localQuery);
-      const explicitMin = Math.max(this.priceMin || 0, queryMin || 0);
+      const explicitMin = Math.floor(Math.max(this.priceMin || 0, queryMin || 0));
       const jumps = this.computePriceJumpSuggestions();
-      if (explicitMin > 0 && explicitMin !== this.serverMinPrice && !jumps.includes(Math.floor(explicitMin))) {
-        jumps.unshift(Math.floor(explicitMin));
+      if (explicitMin >= 1 && explicitMin !== this.serverMinPrice && !jumps.includes(explicitMin)) {
+        jumps.unshift(explicitMin);
       }
 
       mountChildren(
@@ -1983,8 +2353,8 @@ export class LvPriceProApp {
                 'div',
                 { className: 'lvpp-small', style: { color: 'var(--amber)' } },
                 `На сайте ещё ${remainingCount} стр. не загружено` +
-                  (this.siteHighPrice ? ` (диапазон цен на сайте до ${fmtPrice(this.siteHighPrice)})` : '') +
-                  ' — нужные товары, скорее всего, на следующих страницах или выше по цене!'
+                  (this.siteHighPrice ? ` (цены на сайте до ${fmtPrice(this.siteHighPrice)})` : '') +
+                  ' — нужные товары, скорее всего, дальше или выше по цене!'
               )
             : null,
           h(
@@ -2011,6 +2381,18 @@ export class LvPriceProApp {
                     onClick: () => this.digUntilFound(6, 15),
                   },
                   `🔎 Копать дальше (+${Math.min(6, remainingCount)} стр.)`
+                )
+              : null,
+            st.blacklistedCount > 0 && !this.bypassBlacklist
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'lvpp-btn',
+                    style: { height: '38px' },
+                    dataset: { action: 'bypass-blacklist' },
+                  },
+                  `Показать скрытые ЧС (${st.blacklistedCount})`
                 )
               : null,
             h('button', { type: 'button', className: 'lvpp-btn', style: { height: '38px' }, dataset: { action: 'reset-all-filters' } }, 'Сбросить фильтры')
@@ -2087,7 +2469,7 @@ export class LvPriceProApp {
               type: 'button',
               className: 'lvpp-sku-pill',
               dataset: { skuSearch: sku },
-              title: `Искать точно этот артикул ${sku}`,
+              title: `Открыть поиск артикула ${sku} в новой вкладке`,
             },
             `SKU: ${sku}`
           )
@@ -2119,6 +2501,12 @@ export class LvPriceProApp {
     );
   }
 
+  createShopLabelNode(item) {
+    return item.shopUrl
+      ? h('a', { className: 'lvpp-shop-label', href: item.shopUrl, target: '_blank', rel: 'noopener noreferrer', title: item.shop }, item.shop)
+      : h('span', { className: 'lvpp-shop-label' }, item.shop);
+  }
+
   createTableRowNodes(item, pinnedSet, isExtra = false) {
     const isPinned = pinnedSet.has(item.id);
     const shopKey = (item.shop || '').toLowerCase();
@@ -2133,13 +2521,13 @@ export class LvPriceProApp {
       h(
         'div',
         { className: 'lvpp-item-title-col' },
-        h('a', { className: 'lvpp-item-title', href: item.url, target: '_blank', rel: 'nofollow noopener' }, item.title),
+        h('a', { className: 'lvpp-item-title', href: item.url, target: '_blank', rel: 'nofollow noopener noreferrer' }, item.title),
         h(
           'div',
           { className: 'lvpp-item-sub' },
           this.createItemBadgesAndSkus(item),
-          h('a', { className: 'lvpp-ext-link', href: buildAmazonUrl(item), target: '_blank', rel: 'noopener', title: 'Сравнить на Amazon.de' }, 'amz.de'),
-          h('a', { className: 'lvpp-ext-link', href: buildIdealoUrl(item), target: '_blank', rel: 'noopener', title: 'Сравнить на Idealo.de' }, 'idealo')
+          h('a', { className: 'lvpp-ext-link', href: buildAmazonUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Amazon.de' }, 'amz.de'),
+          h('a', { className: 'lvpp-ext-link', href: buildIdealoUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Idealo.de' }, 'idealo')
         ),
         extras.length > 0
           ? h(
@@ -2155,9 +2543,7 @@ export class LvPriceProApp {
         h(
           'div',
           { className: 'lvpp-shop-cell-top' },
-          item.shopUrl
-            ? h('a', { className: 'lvpp-shop-label', href: item.shopUrl, target: '_blank', rel: 'noopener', title: item.shop }, item.shop)
-            : h('span', { className: 'lvpp-shop-label' }, item.shop),
+          this.createShopLabelNode(item),
           h(
             'button',
             {
@@ -2169,7 +2555,8 @@ export class LvPriceProApp {
             icon('ban')
           )
         ),
-        this.createRatingNode(item)
+        this.createRatingNode(item),
+        item.deliverySummary ? h('span', { className: 'lvpp-mobile-deliv' }, item.deliverySummary) : null
       ),
       h(
         'div',
@@ -2192,7 +2579,7 @@ export class LvPriceProApp {
         ),
         h(
           'a',
-          { className: 'lvpp-act-btn', href: item.url, target: '_blank', rel: 'nofollow noopener', title: 'Открыть в магазине' },
+          { className: 'lvpp-act-btn', href: item.url, target: '_blank', rel: 'nofollow noopener noreferrer', title: 'Открыть в магазине' },
           icon('external')
         )
       )
@@ -2222,122 +2609,141 @@ export class LvPriceProApp {
     );
   }
 
+  createListCardNode(item, pinnedSet, isExtra = false) {
+    const isPinned = pinnedSet.has(item.id);
+    const shopKey = (item.shop || '').toLowerCase();
+    const extras = !isExtra && item._shopExtras?.length ? item._shopExtras : [];
+    const extrasKey = `${item.id}_${shopKey}`;
+    const isExpanded = this.expandedShopExtras.has(extrasKey);
+
+    const card = h(
+      'div',
+      { className: `lvpp-list-card ${isExtra ? 'is-extra' : ''}` },
+      this.createThumbNode(item, 'lvpp-thumb'),
+      h(
+        'div',
+        { style: { minWidth: '0' } },
+        h(
+          'a',
+          { className: 'lvpp-item-title', style: { fontSize: '14.5px' }, href: item.url, target: '_blank', rel: 'nofollow noopener noreferrer' },
+          item.title
+        ),
+        item.category ? h('div', { className: 'lvpp-list-cat' }, item.category) : null,
+        h(
+          'div',
+          { className: 'lvpp-item-sub', style: { marginTop: '6px' } },
+          this.createShopLabelNode(item),
+          this.createRatingNode(item),
+          item.deliverySummary ? h('span', { className: 'lvpp-small lvpp-muted' }, item.deliverySummary) : null
+        ),
+        h(
+          'div',
+          { className: 'lvpp-item-sub', style: { marginTop: '5px' } },
+          this.createItemBadgesAndSkus(item),
+          h('a', { className: 'lvpp-ext-link', href: buildAmazonUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Amazon.de' }, 'amz.de'),
+          h('a', { className: 'lvpp-ext-link', href: buildIdealoUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Idealo.de' }, 'idealo')
+        ),
+        extras.length > 0
+          ? h(
+              'button',
+              { type: 'button', className: 'lvpp-extras-toggle', dataset: { expandExtras: extrasKey } },
+              isExpanded ? '▾ Скрыть' : `▸ + ещё ${extras.length} от ${item.shop}`
+            )
+          : null
+      ),
+      h(
+        'div',
+        { className: 'lvpp-list-right' },
+        h('div', { className: 'lvpp-price-cell' }, this.createPriceNodes(item)),
+        h(
+          'div',
+          { style: { display: 'flex', gap: '4px' } },
+          h('button', { type: 'button', className: 'lvpp-act-btn is-ban', dataset: { banShop: shopKey }, title: `В ЧС: ${item.shop}` }, icon('ban')),
+          h(
+            'button',
+            { type: 'button', className: `lvpp-act-btn ${isPinned ? 'is-pinned' : ''}`, dataset: { pinId: item.id }, title: 'Отложить' },
+            icon(isPinned ? 'starFilled' : 'star')
+          ),
+          h('a', { className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active', href: item.url, target: '_blank', rel: 'nofollow noopener noreferrer' }, 'Перейти ↗')
+        )
+      )
+    );
+
+    if (isExpanded && extras.length > 0) {
+      return [card, ...extras.flatMap((ex) => this.createListCardNode(ex, pinnedSet, true))];
+    }
+    return [card];
+  }
+
   createListView(pageItems, pinnedSet) {
     return h(
       'div',
       { className: 'lvpp-list-wrap' },
-      pageItems.flatMap((item) => {
-        const isPinned = pinnedSet.has(item.id);
-        const shopKey = (item.shop || '').toLowerCase();
-        const extras = item._shopExtras?.length ? item._shopExtras : [];
-        const extrasKey = `${item.id}_${shopKey}`;
-        const isExpanded = this.expandedShopExtras.has(extrasKey);
-
-        const card = h(
-          'div',
-          { className: 'lvpp-list-card' },
-          this.createThumbNode(item, 'lvpp-thumb'),
-          h(
-            'div',
-            { style: { minWidth: '0' } },
-            h(
-              'a',
-              { className: 'lvpp-item-title', style: { fontSize: '14.5px' }, href: item.url, target: '_blank', rel: 'nofollow noopener' },
-              item.title
-            ),
-            item.category ? h('div', { className: 'lvpp-list-cat' }, item.category) : null,
-            h(
-              'div',
-              { className: 'lvpp-item-sub', style: { marginTop: '6px' } },
-              h('span', { className: 'lvpp-shop-label' }, item.shop),
-              this.createRatingNode(item),
-              item.deliverySummary ? h('span', { className: 'lvpp-small lvpp-muted' }, item.deliverySummary) : null
-            ),
-            h(
-              'div',
-              { className: 'lvpp-item-sub', style: { marginTop: '5px' } },
-              this.createItemBadgesAndSkus(item),
-              h('a', { className: 'lvpp-ext-link', href: buildAmazonUrl(item), target: '_blank', rel: 'noopener' }, 'amz.de'),
-              h('a', { className: 'lvpp-ext-link', href: buildIdealoUrl(item), target: '_blank', rel: 'noopener' }, 'idealo')
-            ),
-            extras.length > 0
-              ? h(
-                  'button',
-                  { type: 'button', className: 'lvpp-extras-toggle', dataset: { expandExtras: extrasKey } },
-                  isExpanded ? '▾ Скрыть' : `▸ + ещё ${extras.length} от ${item.shop}`
-                )
-              : null
-          ),
-          h(
-            'div',
-            { className: 'lvpp-list-right' },
-            h('div', { className: 'lvpp-price-cell' }, this.createPriceNodes(item)),
-            h(
-              'div',
-              { style: { display: 'flex', gap: '4px' } },
-              h('button', { type: 'button', className: 'lvpp-act-btn is-ban', dataset: { banShop: shopKey }, title: `В ЧС: ${item.shop}` }, icon('ban')),
-              h(
-                'button',
-                { type: 'button', className: `lvpp-act-btn ${isPinned ? 'is-pinned' : ''}`, dataset: { pinId: item.id }, title: 'Отложить' },
-                icon(isPinned ? 'starFilled' : 'star')
-              ),
-              h('a', { className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active', href: item.url, target: '_blank', rel: 'nofollow noopener' }, 'Перейти ↗')
-            )
-          )
-        );
-
-        if (isExpanded && extras.length > 0) {
-          return [
-            card,
-            h(
-              'div',
-              { style: { paddingLeft: '20px', display: 'flex', flexDirection: 'column', gap: '6px' } },
-              this.createTableView(extras, pinnedSet)
-            ),
-          ];
-        }
-        return [card];
-      })
+      pageItems.flatMap((item) => this.createListCardNode(item, pinnedSet, false))
     );
+  }
+
+  createGridCardNodes(item, pinnedSet, isExtra = false) {
+    const isPinned = pinnedSet.has(item.id);
+    const shopKey = (item.shop || '').toLowerCase();
+    const extras = !isExtra && item._shopExtras?.length ? item._shopExtras : [];
+    const extrasKey = `${item.id}_${shopKey}`;
+    const isExpanded = this.expandedShopExtras.has(extrasKey);
+
+    const card = h(
+      'div',
+      { className: `lvpp-grid-card ${isExtra ? 'is-extra' : ''}` },
+      this.createThumbNode(item, 'lvpp-grid-img'),
+      h('a', { className: 'lvpp-item-title', href: item.url, target: '_blank', rel: 'nofollow noopener noreferrer' }, item.title),
+      h(
+        'div',
+        { className: 'lvpp-item-sub' },
+        this.createItemBadgesAndSkus(item),
+        h('a', { className: 'lvpp-ext-link', href: buildAmazonUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Amazon.de' }, 'amz.de'),
+        h('a', { className: 'lvpp-ext-link', href: buildIdealoUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Idealo.de' }, 'idealo')
+      ),
+      h(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+        this.createShopLabelNode(item),
+        this.createRatingNode(item)
+      ),
+      item.deliverySummary ? h('div', { className: 'lvpp-deliv-cell', style: { display: 'block' } }, item.deliverySummary) : null,
+      extras.length > 0
+        ? h(
+            'button',
+            { type: 'button', className: 'lvpp-extras-toggle', dataset: { expandExtras: extrasKey } },
+            isExpanded ? '▾ Скрыть' : `▸ + ещё ${extras.length} от ${item.shop}`
+          )
+        : null,
+      h(
+        'div',
+        { className: 'lvpp-grid-footer' },
+        h('div', null, this.createPriceNodes(item)),
+        h(
+          'div',
+          { style: { display: 'flex', gap: '2px' } },
+          h('button', { type: 'button', className: 'lvpp-act-btn is-ban', dataset: { banShop: shopKey }, title: `В ЧС: ${item.shop}` }, icon('ban')),
+          h(
+            'button',
+            { type: 'button', className: `lvpp-act-btn ${isPinned ? 'is-pinned' : ''}`, dataset: { pinId: item.id }, title: 'Отложить' },
+            icon(isPinned ? 'starFilled' : 'star')
+          )
+        )
+      )
+    );
+
+    if (isExpanded && extras.length > 0) {
+      return [card, ...extras.flatMap((ex) => this.createGridCardNodes(ex, pinnedSet, true))];
+    }
+    return [card];
   }
 
   createGridView(pageItems, pinnedSet) {
     return h(
       'div',
       { className: 'lvpp-grid-wrap' },
-      pageItems.map((item) => {
-        const isPinned = pinnedSet.has(item.id);
-        const shopKey = (item.shop || '').toLowerCase();
-        return h(
-          'div',
-          { className: 'lvpp-grid-card' },
-          this.createThumbNode(item, 'lvpp-grid-img'),
-          h('a', { className: 'lvpp-item-title', href: item.url, target: '_blank', rel: 'nofollow noopener' }, item.title),
-          h('div', { className: 'lvpp-item-sub' }, this.createItemBadgesAndSkus(item)),
-          h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
-            h('span', { className: 'lvpp-shop-label' }, item.shop),
-            item.rating != null ? h('span', { className: 'lvpp-rating' }, `★ ${item.rating.toFixed(1)}`) : null
-          ),
-          item.deliverySummary ? h('div', { className: 'lvpp-deliv-cell', style: { display: 'block' } }, item.deliverySummary) : null,
-          h(
-            'div',
-            { className: 'lvpp-grid-footer' },
-            h('div', null, this.createPriceNodes(item)),
-            h(
-              'div',
-              { style: { display: 'flex', gap: '2px' } },
-              h('button', { type: 'button', className: 'lvpp-act-btn is-ban', dataset: { banShop: shopKey }, title: `В ЧС: ${item.shop}` }, icon('ban')),
-              h(
-                'button',
-                { type: 'button', className: `lvpp-act-btn ${isPinned ? 'is-pinned' : ''}`, dataset: { pinId: item.id }, title: 'Отложить' },
-                icon(isPinned ? 'starFilled' : 'star')
-              )
-            )
-          )
-        );
-      })
+      pageItems.flatMap((item) => this.createGridCardNodes(item, pinnedSet, false))
     );
   }
 
@@ -2435,33 +2841,42 @@ export class LvPriceProApp {
     }
   }
 
-  async togglePinItem(itemId) {
+  async togglePinItem(itemId, buttonEl = null) {
     const idx = this.settings.pinnedItems.findIndex((p) => p.id === itemId);
+    let nowPinned = false;
     if (idx !== -1) {
       this.settings.pinnedItems.splice(idx, 1);
-      await this.persistSettings();
-      this.updateBadges();
-      this.renderResultsList();
-      return;
+      nowPinned = false;
+    } else {
+      const found = this.rawItems.find((it) => it.id === itemId);
+      if (!found) return;
+      this.settings.pinnedItems.unshift({
+        id: found.id,
+        source: found.source,
+        title: found.title,
+        shop: found.shop,
+        price: found.price,
+        deliveryCost: found.deliveryCost,
+        url: found.url,
+        image: found.image,
+        savedAt: Date.now(),
+      });
+      this.settings.pinnedItems = this.settings.pinnedItems.slice(0, 50);
+      nowPinned = true;
     }
-    const found = this.rawItems.find((it) => it.id === itemId);
-    if (!found) return;
-    this.settings.pinnedItems.unshift({
-      id: found.id,
-      source: found.source,
-      title: found.title,
-      shop: found.shop,
-      price: found.price,
-      deliveryCost: found.deliveryCost,
-      url: found.url,
-      image: found.image,
-      savedAt: Date.now(),
-    });
-    this.settings.pinnedItems = this.settings.pinnedItems.slice(0, 50);
+
     await this.persistSettings();
     this.updateBadges();
-    this.renderResultsList();
-    this.showToast('Добавлено в «Отложенные / Сравнение»');
+
+    // Update clicked button in-place instead of rebuilding all 100-500 product rows!
+    if (buttonEl) {
+      buttonEl.classList.toggle('is-pinned', nowPinned);
+      buttonEl.title = nowPinned ? 'Убрать из сравнения' : 'Отложить / сравнить';
+      mountChildren(buttonEl, icon(nowPinned ? 'starFilled' : 'star'));
+    } else {
+      this.renderResultsList();
+    }
+    if (nowPinned) this.showToast('Добавлено в «Отложенные / Сравнение»');
   }
 
   updateBadges() {
@@ -2488,17 +2903,7 @@ export class LvPriceProApp {
         pinned.map((p) =>
           h(
             'div',
-            {
-              style: {
-                display: 'flex',
-                alignItems: 'center',
-                gap: '12px',
-                padding: '8px',
-                border: '1px solid var(--border)',
-                borderRadius: '8px',
-                background: 'var(--bg-card)',
-              },
-            },
+            { className: 'lvpp-compare-row' },
             h(
               'div',
               { className: 'lvpp-thumb', style: { width: '48px', height: '48px' } },
@@ -2506,8 +2911,8 @@ export class LvPriceProApp {
             ),
             h(
               'div',
-              { style: { flex: '1', minWidth: '0' } },
-              h('a', { className: 'lvpp-item-title', href: p.url, target: '_blank', rel: 'nofollow noopener' }, p.title),
+              { style: { flex: '1', minWidth: '140px' } },
+              h('a', { className: 'lvpp-item-title', href: p.url, target: '_blank', rel: 'nofollow noopener noreferrer' }, p.title),
               h('div', { className: 'lvpp-small lvpp-muted' }, `${p.shop} · ${p.source === 'kurpirkt' ? 'KurPirkt' : 'Salidzini'}`)
             ),
             h(
@@ -2543,9 +2948,9 @@ export class LvPriceProApp {
     const body = this.shadow.getElementById('lvpp-settings-body');
     if (!backdrop || !body) return;
 
-    const suggestions = DEFAULT_BLACKLIST_SUGGESTIONS.filter(
-      (s) => !this.settings.blacklistedShops.includes(s)
-    );
+    const blLabel = h('div', { className: 'lvpp-field-label' });
+    const blSuggestionsWrap = h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' } });
+    const blTagsWrap = h('div', { className: 'lvpp-tag-list', style: { marginTop: '4px' } });
 
     const addBlInput = h('input', {
       type: 'text',
@@ -2555,6 +2960,54 @@ export class LvPriceProApp {
       style: { height: '34px', paddingLeft: '10px' },
     });
 
+    // Update ONLY the blacklist tags in-place so unsaved textarea edits are NEVER wiped!
+    const refreshBlacklistSection = () => {
+      blLabel.textContent = `Чёрный список магазинов (${this.settings.blacklistedShops.length})`;
+      const suggestions = DEFAULT_BLACKLIST_SUGGESTIONS.filter(
+        (s) => !this.settings.blacklistedShops.includes(s)
+      );
+      if (suggestions.length) {
+        blSuggestionsWrap.style.display = 'flex';
+        mountChildren(
+          blSuggestionsWrap,
+          h('span', { className: 'lvpp-small lvpp-muted' }, 'Часто банят:'),
+          suggestions.map((s) =>
+            h('button', { type: 'button', className: 'lvpp-chip', onClick: () => addBl(s) }, `+ ${s}`)
+          )
+        );
+      } else {
+        blSuggestionsWrap.style.display = 'none';
+      }
+
+      mountChildren(
+        blTagsWrap,
+        this.settings.blacklistedShops.length
+          ? this.settings.blacklistedShops.map((s) =>
+              h(
+                'span',
+                { className: 'lvpp-tag' },
+                s,
+                ' ',
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: async () => {
+                      this.settings.blacklistedShops = this.settings.blacklistedShops.filter((x) => x !== s);
+                      await this.persistSettings();
+                      refreshBlacklistSection();
+                      if (this.pageType === 'results') this.refreshView();
+                      else this.updateBadges();
+                    },
+                  },
+                  '×'
+                )
+              )
+            )
+          : h('span', { className: 'lvpp-small lvpp-muted' }, 'Чёрный список пуст')
+      );
+    };
+
     const addBl = async (raw) => {
       const items = String(raw || '')
         .split(/[,\s]+/)
@@ -2562,8 +3015,9 @@ export class LvPriceProApp {
         .filter(Boolean);
       if (!items.length) return;
       this.settings.blacklistedShops = [...new Set([...this.settings.blacklistedShops, ...items])];
+      addBlInput.value = '';
       await this.persistSettings();
-      this.openSettingsModal();
+      refreshBlacklistSection();
       if (this.pageType === 'results') this.refreshView();
       else this.updateBadges();
     };
@@ -2613,6 +3067,11 @@ export class LvPriceProApp {
             try {
               this.settings = await saveSettings(parseImportedSettingsJson(importTextarea.value || ''));
               this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
+              this.syncShellControls();
+              if (!this.settings.enabled) {
+                this.disableOverlay();
+                return;
+              }
               this.openSettingsModal();
               if (this.pageType === 'results') this.refreshView();
               this.showToast('Настройки и ЧС успешно импортированы!');
@@ -2642,56 +3101,41 @@ export class LvPriceProApp {
       )
     );
 
+    const prepChk = h('input', {
+      type: 'checkbox',
+      checked: this.settings.accessoryCheckPrepositions,
+      onChange: async (e) => {
+        this.settings.accessoryCheckPrepositions = e.target.checked;
+        await this.persistSettings();
+        if (this.pageType === 'results') this.refreshView();
+      },
+    });
+    const catChk = h('input', {
+      type: 'checkbox',
+      checked: this.settings.accessoryCheckCategory,
+      onChange: async (e) => {
+        this.settings.accessoryCheckCategory = e.target.checked;
+        await this.persistSettings();
+        if (this.pageType === 'results') this.refreshView();
+      },
+    });
+
+    refreshBlacklistSection();
+
     mountChildren(
       body,
       h(
         'div',
         { className: 'lvpp-field-group' },
-        h('div', { className: 'lvpp-field-label' }, `Чёрный список магазинов (${this.settings.blacklistedShops.length})`),
+        blLabel,
         h(
           'div',
           { style: { display: 'flex', gap: '6px' } },
           addBlInput,
           h('button', { type: 'button', className: 'lvpp-btn lvpp-btn-primary', style: { height: '34px' }, onClick: () => addBl(addBlInput.value) }, 'Добавить')
         ),
-        suggestions.length
-          ? h(
-              'div',
-              { style: { display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' } },
-              h('span', { className: 'lvpp-small lvpp-muted' }, 'Часто банят:'),
-              suggestions.map((s) =>
-                h('button', { type: 'button', className: 'lvpp-chip', onClick: () => addBl(s) }, `+ ${s}`)
-              )
-            )
-          : null,
-        h(
-          'div',
-          { className: 'lvpp-tag-list', style: { marginTop: '4px' } },
-          this.settings.blacklistedShops.length
-            ? this.settings.blacklistedShops.map((s) =>
-                h(
-                  'span',
-                  { className: 'lvpp-tag' },
-                  s,
-                  ' ',
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      onClick: async () => {
-                        this.settings.blacklistedShops = this.settings.blacklistedShops.filter((x) => x !== s);
-                        await this.persistSettings();
-                        this.openSettingsModal();
-                        if (this.pageType === 'results') this.refreshView();
-                        else this.updateBadges();
-                      },
-                    },
-                    '×'
-                  )
-                )
-              )
-            : h('span', { className: 'lvpp-small lvpp-muted' }, 'Чёрный список пуст')
-        )
+        blSuggestionsWrap,
+        blTagsWrap
       ),
       h(
         'div',
@@ -2723,34 +3167,8 @@ export class LvPriceProApp {
         h(
           'div',
           { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-          h(
-            'label',
-            { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },
-            h('input', {
-              type: 'checkbox',
-              checked: this.settings.accessoryCheckPrepositions,
-              onChange: async (e) => {
-                this.settings.accessoryCheckPrepositions = e.target.checked;
-                await this.persistSettings();
-                if (this.pageType === 'results') this.refreshView();
-              },
-            }),
-            h('span', null, 'Отсекать по предлогам совместимости (for / priekš / do / na / für / для + запрос)')
-          ),
-          h(
-            'label',
-            { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },
-            h('input', {
-              type: 'checkbox',
-              checked: this.settings.accessoryCheckCategory,
-              onChange: async (e) => {
-                this.settings.accessoryCheckCategory = e.target.checked;
-                await this.persistSettings();
-                if (this.pageType === 'results') this.refreshView();
-              },
-            }),
-            h('span', null, 'Отсекать по конечной категории товара (Vāciņi, Stikli, Aksesuāri, Rezerves daļas…)')
-          )
+          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } }, prepChk, h('span', null, 'Отсекать по предлогам совместимости (for / priekš / do / na / für / для + запрос)')),
+          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } }, catChk, h('span', null, 'Отсекать по конечной категории товара (Vāciņi, Stikli, Aksesuāri, Rezerves daļas…)'))
         ),
         h('div', { className: 'lvpp-small lvpp-muted', style: { marginTop: '4px' } }, 'Стоп-слова аксессуаров (через запятую, * в конце = префикс, напр. aizsarg*):'),
         accWordsTextarea,
@@ -2789,8 +3207,11 @@ export class LvPriceProApp {
                 this.settings.accessoryBrands = [...ACCESSORY_BRANDS];
                 this.settings.accessoryCheckPrepositions = true;
                 this.settings.accessoryCheckCategory = true;
+                accWordsTextarea.value = this.settings.accessoryStopwords.join(', ');
+                accBrandsTextarea.value = this.settings.accessoryBrands.join(', ');
+                prepChk.checked = true;
+                catChk.checked = true;
                 await this.persistSettings();
-                this.openSettingsModal();
                 if (this.pageType === 'results') this.refreshView();
                 this.showToast('Правила аксессуаров сброшены по умолчанию');
               },
@@ -2818,6 +3239,7 @@ export class LvPriceProApp {
                   .map((s) => s.toLowerCase().trim())
                   .filter(Boolean);
                 this.settings.trustedShops = list.length ? [...new Set(list)] : [...TRUSTED_LV_SHOPS];
+                trustedTextarea.value = this.settings.trustedShops.join(', ');
                 await this.persistSettings();
                 this.showToast(`Сохранено доверенных магазинов: ${this.settings.trustedShops.length}`);
                 if (this.pageType === 'results') this.refreshView();
@@ -2832,9 +3254,10 @@ export class LvPriceProApp {
               className: 'lvpp-btn lvpp-btn-sm',
               onClick: async () => {
                 this.settings.trustedShops = [...TRUSTED_LV_SHOPS];
+                trustedTextarea.value = this.settings.trustedShops.join(', ');
                 await this.persistSettings();
-                this.openSettingsModal();
                 if (this.pageType === 'results') this.refreshView();
+                this.showToast('Доверенные магазины сброшены по умолчанию');
               },
             },
             'По умолчанию'
@@ -2918,7 +3341,8 @@ export class LvPriceProApp {
             {
               type: 'button',
               className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
-              onClick: () => {
+              onClick: (e) => {
+                e.stopPropagation();
                 toast.classList.remove('is-show');
                 action.onClick?.();
               },

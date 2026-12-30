@@ -1,130 +1,83 @@
-// Toolbar popup quick launcher for Chromium & Firefox
+// Hardened toolbar popup quick launcher for Firefox (browser.* Promise API) & Chromium (chrome.*)
+// Shares queryParser.js & storage.js directly — zero duplicated regexes, zero Firefox callback TypeErrors!
 
-const STORAGE_KEY = 'lv_price_pro_v1';
-const HASH_PREFIX = 'lvpp=';
-const api = typeof browser !== 'undefined' ? browser : chrome;
+import { HASH_PREFIX } from '../core/constants.js';
+import { extractMinPriceFromQuery, extractUpstreamQuery, parseQuery } from '../core/queryParser.js';
+import { loadSettings, saveSettings } from '../core/storage.js';
 
-function getStorage() {
-  return new Promise((resolve) => {
-    try {
-      const maybe = api.storage.local.get(STORAGE_KEY, (res) => resolve(res?.[STORAGE_KEY] || null));
-      if (maybe && typeof maybe.then === 'function') {
-        maybe.then((res) => resolve(res?.[STORAGE_KEY] || null)).catch(() => resolve(null));
-      }
-    } catch {
-      resolve(null);
+function createTab(url, active = true) {
+  try {
+    if (typeof browser !== 'undefined' && browser?.tabs?.create) {
+      return browser.tabs.create({ url, active });
     }
-  });
-}
-
-function setStorage(val) {
-  return new Promise((resolve) => {
-    try {
-      const maybe = api.storage.local.set({ [STORAGE_KEY]: val }, () => resolve());
-      if (maybe && typeof maybe.then === 'function') {
-        maybe.then(() => resolve()).catch(() => resolve());
-      }
-    } catch {
-      resolve();
+    if (typeof chrome !== 'undefined' && chrome?.tabs?.create) {
+      return new Promise((resolve) => {
+        chrome.tabs.create({ url, active }, () => resolve());
+      });
     }
-  });
-}
-
-function extractSimpleUpstream(raw) {
-  return String(raw || '')
-    .replace(/\/[^/]+\/[gimsuy]*/g, ' ')
-    .replace(/-\([^)]*\)/g, ' ')
-    .replace(/-(?:"[^"]*"|\S+)/g, ' ')
-    .replace(/\b(?:price|cena|цена|shop|store|veikals|магаз|rating|reitings|рейтинг|cat|category|kat|stock|in|fast|deliv|delivery):[^\s)]+/gi, ' ')
-    .replace(/(?:>=|<=|>|<)\d+(?:[.,]\d+)?€?/g, ' ')
-    .replace(/[()|"]/g, ' ')
-    .replace(/\b(?:OR|AND)\b/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function hasOperators(raw) {
-  return /(?:^|\s)-|"|\||\bOR\b|price:|cena:|shop:|rating|cat:|\/[^/]+\/|[<>]=?\d/i.test(raw);
-}
-
-function extractMinPrice(raw) {
-  const s = String(raw || '');
-  let minP = null;
-  const rangeRe = /(?:price|cena|цена):(\d+(?:[.,]\d+)?)(?:\.\.|-)/gi;
-  let m;
-  while ((m = rangeRe.exec(s)) !== null) {
-    const v = Number(m[1].replace(',', '.'));
-    if (Number.isFinite(v) && v > 0) minP = minP == null ? v : Math.max(minP, v);
+  } catch {
+    // ignore
   }
-  const gtRe = /(?:^|\s)(?:price:|cena:|цена:)?(?:>=|>)(\d+(?:[.,]\d+)?)/gi;
-  while ((m = gtRe.exec(s)) !== null) {
-    const v = Number(m[1].replace(',', '.'));
-    if (Number.isFinite(v) && v > 0) minP = minP == null ? v : Math.max(minP, v);
-  }
-  return minP != null ? Math.floor(minP) : null;
+  window.open(url, '_blank', 'noopener,noreferrer');
+  return Promise.resolve();
 }
 
-function openSite(site, rawQuery) {
+function buildTargetUrl(site, rawQuery) {
   const raw = String(rawQuery || '').trim();
-  const upstream = extractSimpleUpstream(raw) || raw;
-  const minP = extractMinPrice(raw);
-  const hash = raw && hasOperators(raw) ? `#${HASH_PREFIX}${encodeURIComponent(raw)}` : '';
+  if (!raw) {
+    return site === 'kurpirkt' ? 'https://www.kurpirkt.lv/' : 'https://www.salidzini.lv/';
+  }
 
-  let url;
+  const parsed = parseQuery(raw);
+  const upstream = extractUpstreamQuery(raw) || raw;
+  const minP = extractMinPriceFromQuery(raw);
+  const hash = parsed.hasOperators ? `#${HASH_PREFIX}${encodeURIComponent(raw.slice(0, 512))}` : '';
+
   if (site === 'kurpirkt') {
     const p1 = minP ? `&p1=${encodeURIComponent(minP)}` : '';
-    url = raw ? `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(upstream)}${p1}${hash}` : 'https://www.kurpirkt.lv/';
-  } else {
-    const cn = minP ? `&cn=${encodeURIComponent(minP)}` : '';
-    url = raw ? `https://www.salidzini.lv/cena?q=${encodeURIComponent(upstream)}${cn}${hash}` : 'https://www.salidzini.lv/';
+    return `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(upstream)}${p1}${hash}`;
   }
-  api.tabs.create({ url });
+  const cn = minP ? `&cn=${encodeURIComponent(minP)}` : '';
+  return `https://www.salidzini.lv/cena?q=${encodeURIComponent(upstream)}${cn}${hash}`;
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
-  const settings = (await getStorage()) || {
-    enabled: true,
-    blacklistedShops: ['joom.com', 'anete.lv'],
-    pinnedItems: [],
-    viewMode: 'table',
-  };
+  let settings = await loadSettings();
 
   const chk = document.getElementById('enabled-chk');
-  chk.checked = settings.enabled !== false;
-
-  document.getElementById('bl-count').textContent = String((settings.blacklistedShops || []).length);
-  document.getElementById('pin-count').textContent = String((settings.pinnedItems || []).length);
+  const notice = document.getElementById('disabled-notice');
   const viewNames = { table: 'Таблица', list: 'Список', grid: 'Сетка' };
-  document.getElementById('view-mode').textContent = viewNames[settings.viewMode] || 'Таблица';
+
+  const renderState = () => {
+    chk.checked = settings.enabled !== false;
+    notice.classList.toggle('is-show', !chk.checked);
+    document.getElementById('bl-count').textContent = String((settings.blacklistedShops || []).length);
+    document.getElementById('pin-count').textContent = String((settings.pinnedItems || []).length);
+    document.getElementById('view-mode').textContent = viewNames[settings.viewMode] || 'Таблица';
+  };
+
+  renderState();
 
   chk.addEventListener('change', async () => {
-    settings.enabled = chk.checked;
-    await setStorage(settings);
-    // Reload active tab if it's salidzini or kurpirkt
-    try {
-      const tabs = await new Promise((resolve) => {
-        const p = api.tabs.query({ active: true, currentWindow: true }, resolve);
-        if (p && typeof p.then === 'function') p.then(resolve);
-      });
-      const tab = tabs?.[0];
-      if (tab?.id && /salidzini\.lv|kurpirkt\.lv/i.test(tab.url || '')) {
-        api.tabs.reload(tab.id);
-      }
-    } catch {
-      // ignore
-    }
+    // Re-read latest storage before writing so we never overwrite blacklist/pins changed in an open tab
+    const latest = await loadSettings();
+    latest.enabled = chk.checked;
+    settings = await saveSettings(latest);
+    renderState();
+    // Content scripts listen to storage.onChanged and toggle live without needing host_permissions or tab reload!
   });
 
   const qInput = document.getElementById('quick-q');
   document.getElementById('quick-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    openSite('salidzini', qInput.value);
+    createTab(buildTargetUrl('salidzini', qInput.value), true);
   });
   document.getElementById('btn-k').addEventListener('click', () => {
-    openSite('kurpirkt', qInput.value);
+    createTab(buildTargetUrl('kurpirkt', qInput.value), true);
   });
-  document.getElementById('btn-both').addEventListener('click', () => {
-    openSite('salidzini', qInput.value);
-    openSite('kurpirkt', qInput.value);
+  document.getElementById('btn-both').addEventListener('click', async () => {
+    // Create background tab first so popup doesn't close before both tabs are opened!
+    await createTab(buildTargetUrl('kurpirkt', qInput.value), false);
+    await createTab(buildTargetUrl('salidzini', qInput.value), true);
   });
 });

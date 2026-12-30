@@ -1,24 +1,55 @@
-// Live DOM & HTML parser + URL builder for salidzini.lv
+// Hardened live DOM & HTML parser + URL builder for salidzini.lv
 
 import { extractSkus } from '../core/tokenizer.js';
 
 const PAGE_SIZE = 38;
 
-function absUrl(href, origin = 'https://www.salidzini.lv') {
-  if (!href) return '';
-  if (/^(?:https?:|data:)/i.test(href)) return href;
-  if (href.startsWith('//')) return `https:${href}`;
-  if (href.startsWith('/')) return `${origin}${href}`;
-  return `${origin}/${href}`;
+function absUrl(href, origin = 'https://www.salidzini.lv', allowDataImage = false) {
+  const s = String(href || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (allowDataImage && /^data:image\/(?:png|jpeg|webp|gif|svg\+xml);/i.test(s)) return s;
+  if (s.startsWith('//')) return `https:${s}`;
+  if (s.startsWith('/') && !s.startsWith('/\\')) return `${origin}${s}`;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return '';
+  return `${origin}/${s}`;
 }
 
-function parseEuroNumber(text) {
+function stableHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+/**
+ * Parse Euro prices accurately across European & international formats:
+ * "349,99 €", "1 429,00 €", "1,429.00 €", "1.429,00 €", "3099.00 €*", "PVN 0% 349,99 €"
+ */
+export function parseEuroNumber(text) {
   if (!text) return null;
-  const cleaned = String(text).replace(/\u00a0/g, ' ').replace(/\s+/g, '');
-  const m = cleaned.match(/(\d+(?:[.,]\d{1,2})?)/);
-  if (!m) return null;
-  const val = Number(m[1].replace(',', '.'));
-  return Number.isFinite(val) ? val : null;
+  const normalized = String(text).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  // Prefer a numeric price directly adjacent to € / EUR
+  const euroMatch =
+    normalized.match(/(\d[\d\s.,]*\d|\d)\s*(?:€|eur\b)/i) ||
+    normalized.match(/(?:€|eur\b)\s*(\d[\d\s.,]*\d|\d)/i) ||
+    normalized.match(/(\d[\d\s.,]*\d|\d)/);
+  if (!euroMatch) return null;
+
+  let numStr = euroMatch[1].replace(/\s+/g, '');
+  // Thousands separators: "1,429.00" or "1.429,00" or "1,299" / "1.299"
+  if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(numStr)) {
+    numStr = numStr.replace(/,/g, '');
+  } else if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(numStr)) {
+    numStr = numStr.replace(/\./g, '').replace(',', '.');
+  } else {
+    numStr = numStr.replace(',', '.');
+  }
+
+  const val = Number(numStr);
+  return Number.isFinite(val) && val >= 0 ? val : null;
 }
 
 /**
@@ -36,7 +67,7 @@ function parsePriceElement(dataEl) {
       const txt = (node.textContent || '').trim();
       const title = node.getAttribute('title') || '';
       if (/PVN\s*0%/i.test(txt)) {
-        badges.push({ label: 'PVN 0%', title: 'Cena bez PVN / PVN 0%', tone: 'warn' });
+        badges.push({ label: 'PVN 0%', title: 'PVN 0% (пометка Salidzini.lv)', tone: 'warn' });
       }
       if (/lojalit/i.test(title) || node.querySelector?.('img[alt*="loyalty"]')) {
         badges.push({ label: 'Lojalitātes', title: title || 'Lojalitātes pircēju cena', tone: 'info' });
@@ -48,16 +79,30 @@ function parsePriceElement(dataEl) {
     }
   }
 
-  const price = parseEuroNumber(leadText || dataEl.textContent);
+  const price = parseEuroNumber(leadText.trim() || dataEl.textContent);
   return { price, badges };
+}
+
+function extractShippingCost(text) {
+  if (!text) return null;
+  const s = String(text).replace(/\u00a0/g, ' ');
+  // "Bezmaksas piegāde no 50€" = free only ABOVE 50€, NOT a 50€ shipping fee!
+  if (/bezmaksas/i.test(s)) {
+    if (/bezmaksas(?:\s+pieg[aā]de)?\s+(?:no|virs|pas[uū]t[iī]jumiem\s+virs)\s+\d/i.test(s)) {
+      return null;
+    }
+    return 0;
+  }
+  const m = s.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur\b)/i) || s.match(/€\s*(\d+(?:[.,]\d{1,2})?)/);
+  if (!m) return null;
+  const val = Number(m[1].replace(',', '.'));
+  return Number.isFinite(val) && val >= 0 ? val : null;
 }
 
 function parseDelivery(deliveryEl) {
   if (!deliveryEl) {
     return {
       deliveryCost: null,
-      deliveryDays: null,
-      pickupDays: null,
       stockText: '',
       inStock: false,
       deliverySpeed: null,
@@ -70,8 +115,6 @@ function parseDelivery(deliveryEl) {
   else if (deliveryEl.querySelector('.delivery-medium')) deliverySpeed = 'medium';
 
   let deliveryCost = null;
-  let deliveryDays = null;
-  let pickupDays = null;
   let stockText = '';
   let inStock = false;
   const parts = [];
@@ -79,15 +122,13 @@ function parseDelivery(deliveryEl) {
   const truck = deliveryEl.querySelector('.fa-truck');
   if (truck) {
     const title = truck.getAttribute('title') || '';
-    const daysMatch = title.match(/(\d+)\s*darb/i);
-    if (daysMatch) deliveryDays = Number(daysMatch[1]);
-    const costMatch = title.match(/(\d+(?:[.,]\d{1,2})?)\s*€/);
-    if (costMatch) deliveryCost = Number(costMatch[1].replace(',', '.'));
-    else if (/bezmaksas|0\s*€/i.test(title)) deliveryCost = 0;
+    const rawSource = title || (truck.nextSibling?.nodeType === 3 ? truck.nextSibling.textContent : '');
+    const daysMatch = rawSource.match(/(\d+(?:\s*[-–]\s*\d+)?)\s*(?:darb|d\.d\.|d(?=$|[^a-zа-я]))/i);
+    const daysLabel = daysMatch ? `${daysMatch[1].replace(/\s+/g, '')}d` : null;
+    deliveryCost = extractShippingCost(rawSource);
 
-    // Build compact label
     const lbl = [];
-    if (deliveryDays != null) lbl.push(`${deliveryDays}d`);
+    if (daysLabel) lbl.push(daysLabel);
     if (deliveryCost != null) lbl.push(deliveryCost === 0 ? '0€' : `${deliveryCost.toFixed(2).replace(/\.00$/, '')}€`);
     if (lbl.length) parts.push(`🚚 ${lbl.join(' · ')}`);
     else if (title) parts.push(`🚚 ${title.replace(/^Piegāde:\s*/i, '')}`);
@@ -96,10 +137,9 @@ function parseDelivery(deliveryEl) {
   const shopIcon = deliveryEl.querySelector('.fa-shop');
   if (shopIcon) {
     const title = shopIcon.getAttribute('title') || '';
-    const daysMatch = title.match(/(\d+)\s*darb/i);
+    const daysMatch = title.match(/(\d+(?:\s*[-–]\s*\d+)?)\s*(?:darb|d\.d\.|d(?=$|[^a-zа-я]))/i);
     if (daysMatch) {
-      pickupDays = Number(daysMatch[1]);
-      parts.push(`🏪 ${pickupDays}d`);
+      parts.push(`🏪 ${daysMatch[1].replace(/\s+/g, '')}d`);
     } else if (title) {
       parts.push(`🏪 ${title.replace(/^Saņemšana veikalā:\s*/i, '')}`);
     }
@@ -111,7 +151,7 @@ function parseDelivery(deliveryEl) {
     const cleanStock = title.replace(/^Noliktavā:\s*/i, '').trim();
     if (cleanStock) {
       stockText = cleanStock;
-      inStock = !/^0$|^nav$/i.test(cleanStock);
+      inStock = !/^(?:0(?=$|[^0-9])|nav(?=$|[^a-zа-я])|p[eē]c\s+pas[uū]t|out\s+of\s+stock)/i.test(cleanStock);
       parts.push(`📦 ${cleanStock}`);
     } else {
       inStock = true;
@@ -122,8 +162,6 @@ function parseDelivery(deliveryEl) {
 
   return {
     deliveryCost,
-    deliveryDays,
-    pickupDays,
     stockText,
     inStock,
     deliverySpeed,
@@ -140,20 +178,10 @@ function parseRating(shopEl) {
   let rating = null;
   if (m) {
     const code = m[1];
-    // rating-0 -> 0, rating-05 -> 0.5, rating-4 -> 4, rating-45 -> 4.5, rating-5 -> 5
-    if (code.length === 2) rating = Number(code) / 10;
-    else rating = Number(code);
+    rating = code.length === 2 ? Number(code) / 10 : Number(code);
   }
   const reviews = (ratingEl.textContent || '').trim();
   return { rating, reviews };
-}
-
-function extractShopLogo(shopEl, origin) {
-  if (!shopEl) return '';
-  const style = shopEl.getAttribute('style') || '';
-  const m = style.match(/--shop-logo\s*:\s*url\(['"]?([^'")]+)['"]?\)/i);
-  if (!m) return '';
-  return absUrl(m[1], origin);
 }
 
 function extractHighResImage(imgEl, origin) {
@@ -162,9 +190,8 @@ function extractHighResImage(imgEl, origin) {
   if (!rawSrc || rawSrc.includes('noimage_')) {
     return { image: '', fullImage: '' };
   }
-  const image = absUrl(rawSrc, origin);
+  const image = absUrl(rawSrc, origin, true);
   let fullImage = image;
-  // Sponsored images often embed original full-res URL in ?d=...
   if (image.includes('/item_image.jpg?')) {
     try {
       const u = new URL(image);
@@ -177,10 +204,13 @@ function extractHighResImage(imgEl, origin) {
   return { image, fullImage };
 }
 
+const USED_TITLE_RE =
+  /(?:^|[^a-zа-яāčēģīķļņšūž0-9])(?:lietot[aāisu]|atjaunot[aāisu]|used|refurbished|renewed|b\/u|б\/у)(?=$|[^a-zа-яāčēģīķļņšūž0-9])/i;
+
 export const salidziniAdapter = {
   id: 'salidzini',
   name: 'Salidzini.lv',
-  shortBadge: 'S',
+  supportsRatings: true,
   pageSize: PAGE_SIZE,
 
   matchesHost(hostname) {
@@ -194,16 +224,14 @@ export const salidziniAdapter = {
     );
     if (!hasSiteDom) return 'other';
 
-    if (path === '/' || path === '') {
-      // Homepage has #search_form and no main > article
-      if (!doc.querySelector('main > article')) return 'home';
+    if ((path === '/' || path === '') && !urlObj.searchParams.get('q') && !doc.querySelector('main > article')) {
+      return 'home';
     }
-    // Non-search informational / shop pages
-    if (/^\/(veikals|veikali|kontakti|par-mums|noteikumi|privatums|reklama|jaunumi|palidziba)\b/i.test(path)) {
+    if (/^\/(veikals|veikali|kontakti|par-mums|noteikumi|privatums|reklama|jaunumi|palidziba|katalogs|akcijas)\b/i.test(path)) {
       return 'other';
     }
-    if (doc.querySelector('main > article') || doc.querySelector('main > .search-stats') || doc.querySelector('form#search_form input#q')) {
-      if (path === '/' && !urlObj.searchParams.get('q')) return 'home';
+    // Require actual search-results DOM or /cena path — never hijack arbitrary subpages just because header has #search_form!
+    if (doc.querySelector('main > article') || doc.querySelector('main > .search-stats') || /^\/cena\b/i.test(path)) {
       return 'results';
     }
     return 'other';
@@ -216,7 +244,11 @@ export const salidziniAdapter = {
     if (qParam) return qParam.trim();
     const path = (urlObj.pathname || '/').replace(/^\/+|\/+$/g, '');
     if (path && path !== 'cena') {
-      return decodeURIComponent(path).replace(/-/g, ' ').trim();
+      try {
+        return decodeURIComponent(path).replace(/-/g, ' ').trim();
+      } catch {
+        return path.replace(/-/g, ' ').trim();
+      }
     }
     return '';
   },
@@ -236,7 +268,7 @@ export const salidziniAdapter = {
 
   buildSearchUrl(query, hashPayload = '', serverMinPrice = null) {
     let url = `/cena?q=${encodeURIComponent(query)}`;
-    if (serverMinPrice != null && serverMinPrice > 0) {
+    if (serverMinPrice != null && serverMinPrice >= 1) {
       url += `&cn=${encodeURIComponent(Math.floor(serverMinPrice))}`;
     }
     return hashPayload ? `${url}#${hashPayload}` : url;
@@ -246,7 +278,7 @@ export const salidziniAdapter = {
     const u = new URL(baseUrlObj.href);
     u.hash = '';
     u.searchParams.delete('offset');
-    if (minPrice != null && minPrice > 0) {
+    if (minPrice != null && minPrice >= 1) {
       u.searchParams.set('cn', String(Math.floor(minPrice)));
     } else {
       u.searchParams.delete('cn');
@@ -265,24 +297,30 @@ export const salidziniAdapter = {
     return u.toString();
   },
 
-  buildVariantSearchUrl(variantQuery, origin = 'https://www.salidzini.lv') {
-    return `${origin}/cena?q=${encodeURIComponent(variantQuery)}`;
+  buildVariantSearchUrl(variantQuery, origin = 'https://www.salidzini.lv', serverMinPrice = null) {
+    let url = `${origin}/cena?q=${encodeURIComponent(variantQuery)}`;
+    if (serverMinPrice != null && serverMinPrice >= 1) {
+      url += `&cn=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    }
+    return url;
   },
 
   buildCrossSiteUrl(query, hashPayload = '', serverMinPrice = null) {
     let url = `https://www.kurpirkt.lv/cena.php?q=${encodeURIComponent(query)}`;
-    if (serverMinPrice != null && serverMinPrice > 0) {
+    if (serverMinPrice != null && serverMinPrice >= 1) {
       url += `&p1=${encodeURIComponent(Math.floor(serverMinPrice))}`;
     }
     return hashPayload ? `${url}#${hashPayload}` : url;
   },
 
   parseDocument(doc, sourceUrl = window.location.href) {
-    const origin = new URL(sourceUrl).origin;
+    const urlObj = new URL(sourceUrl);
+    const origin = urlObj.origin;
+    const currentPageNum = this.getCurrentPageNumber(doc, urlObj);
     const articles = doc.querySelectorAll('main > article');
     const items = [];
 
-    articles.forEach((article, idx) => {
+    articles.forEach((article) => {
       const shopLink = article.querySelector('a.shop');
       const productLink = article.querySelector('a.product');
       if (!productLink) return;
@@ -292,7 +330,6 @@ export const salidziniAdapter = {
       const title = (titleEl?.textContent || '').replace(/\s+/g, ' ').trim();
       if (!title) return;
 
-      // Sponsored check: green "Reklama" badge div, /re... redirect, or item_image.jpg
       let isSponsored = /^\/re[a-z0-9]/i.test(href);
       if (!isSponsored) {
         const directDivs = productLink.querySelectorAll(':scope > div');
@@ -306,11 +343,9 @@ export const salidziniAdapter = {
 
       const shopNameEl = shopLink?.querySelector('strong');
       const shop = (shopNameEl?.textContent || '').trim() || 'Nezināms';
-      const shopUrl = absUrl(shopLink?.getAttribute('href') || '', origin);
-      const shopLogo = extractShopLogo(shopLink, origin);
+      const shopUrl = absUrl(shopLink?.getAttribute('href') || '', origin, false);
       const { rating, reviews } = parseRating(shopLink);
 
-      // Category breadcrumb: direct `span` child of `a.product`
       let category = '';
       for (const child of productLink.children) {
         if (child.tagName === 'SPAN') {
@@ -329,23 +364,24 @@ export const salidziniAdapter = {
       const hasUsedBadge = Array.from(titleEl?.querySelectorAll('b, span') || []).some((el) =>
         /^lietot/i.test((el.textContent || '').trim())
       );
-      const isUsed = hasUsedBadge || /\blietot[as]\b|\bused\b|\brefurbished\b|\batjaunot[as]\b/i.test(title);
+      const isUsed = hasUsedBadge || USED_TITLE_RE.test(title);
       if (isUsed && !badges.some((b) => b.label === 'Lietots')) {
         badges.push({ label: 'Lietots', title: 'Lietota prece (б/у)', tone: 'danger' });
       }
 
-      // Extract itemid if present for stable unique ID
+      // Unique stable ID: separate ad namespace + hashed fallback (no cross-page idx collision!)
       const itemIdMatch = href.match(/[?&](?:itemid|id)=([^&]+)/i);
-      const id = itemIdMatch ? `s_${itemIdMatch[1]}` : `s_${idx}_${shop}_${price}`;
+      const id = itemIdMatch
+        ? `${isSponsored ? 's_ad_' : 's_'}${itemIdMatch[1]}`
+        : `s_${stableHash(`${shop}|${href}|${title}|${price}`)}`;
 
       items.push({
         id,
         source: 'salidzini',
         title,
-        url: absUrl(href, origin),
+        url: absUrl(href, origin, false),
         shop,
         shopUrl,
-        shopLogo,
         rating,
         reviews,
         price,
@@ -361,18 +397,14 @@ export const salidziniAdapter = {
       });
     });
 
-    // Total counts & pagination info
     let totalItems = items.length;
-    let totalPages = 1;
-    let totalShops = null;
+    let totalPages = currentPageNum;
 
     const statsEl = doc.querySelector('main > .search-stats');
     if (statsEl) {
       const text = statsEl.textContent || '';
-      const precesMatch = text.match(/(\d[\d\s]*)\s*prece/i);
+      const precesMatch = text.match(/(\d+(?:\s+\d+)*)\s+prece/i);
       if (precesMatch) totalItems = Number(precesMatch[1].replace(/\s+/g, '')) || totalItems;
-      const shopsMatch = text.match(/(\d[\d\s]*)\s*veikal/i);
-      if (shopsMatch) totalShops = Number(shopsMatch[1].replace(/\s+/g, '')) || null;
     }
 
     const pagingEl = doc.querySelector('main > div.paging');
@@ -380,36 +412,33 @@ export const salidziniAdapter = {
       const pagingText = pagingEl.textContent || '';
       const pagesMatch = pagingText.match(/\((\d+)\s*lapa/i);
       if (pagesMatch) {
-        totalPages = Math.max(1, Number(pagesMatch[1]));
+        totalPages = Math.max(currentPageNum, Number(pagesMatch[1]));
       } else {
-        // Fallback: inspect max offset link
         let maxOffset = 0;
         pagingEl.querySelectorAll('a.page[href*="offset="]').forEach((a) => {
           const m = (a.getAttribute('href') || '').match(/offset=(\d+)/);
           if (m) maxOffset = Math.max(maxOffset, Number(m[1]));
         });
-        if (maxOffset > 0) totalPages = Math.floor(maxOffset / PAGE_SIZE) + 1;
+        if (maxOffset > 0) totalPages = Math.max(currentPageNum, Math.floor(maxOffset / PAGE_SIZE) + 1);
       }
-      const noMatch = pagingText.match(/no\s+(\d[\d\s]*)/i);
+      const noMatch = pagingText.match(/no\s+(\d+(?:\s+\d+)*)/i);
       if (noMatch) {
         totalItems = Number(noMatch[1].replace(/\s+/g, '')) || totalItems;
       }
     }
 
-    // Related searches
     const relatedSearches = [];
     doc.querySelectorAll('main > div.related-search > a').forEach((a) => {
       const label = (a.textContent || '').trim();
-      const href = absUrl(a.getAttribute('href') || '', origin);
+      const href = absUrl(a.getAttribute('href') || '', origin, false);
       if (label && href) relatedSearches.push({ label, href });
     });
 
-    // Native toggle links (e.g., show accessories acc=1, show used su=1)
     const nativeToggles = [];
     if (statsEl) {
       statsEl.querySelectorAll('a[href*="acc="], a[href*="su="]').forEach((a) => {
         const label = (a.textContent || '').trim();
-        const href = absUrl(a.getAttribute('href') || '', origin);
+        const href = absUrl(a.getAttribute('href') || '', origin, false);
         if (label && href) nativeToggles.push({ label, href });
       });
     }
@@ -418,7 +447,6 @@ export const salidziniAdapter = {
       items,
       totalItems,
       totalPages,
-      totalShops,
       relatedSearches: relatedSearches.slice(0, 12),
       nativeToggles,
     };

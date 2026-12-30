@@ -90,6 +90,19 @@ svg {
   display: flex;
   flex-direction: column;
 }
+.lvpp-shell.is-disabled {
+  min-height: 0;
+  height: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+/* Prevent duplicate native browser clear "x" inside search inputs */
+input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
 
 /* ---------- Floating Restore Pill (when Original site is visible) ---------- */
 .lvpp-restore-pill {
@@ -401,6 +414,8 @@ svg {
   border-top: 1px dashed var(--border);
   background: var(--bg-elev);
   display: none;
+  max-height: 55vh;
+  overflow-y: auto;
 }
 .lvpp-help-panel.is-open {
   display: block;
@@ -1252,10 +1267,12 @@ svg {
   position: relative;
   width: 100%;
   max-width: 520px;
+  max-height: 92vh;
+  overflow-y: auto;
   background: var(--bg-elev);
   border: 1px solid var(--border-strong);
   border-radius: 14px;
-  overflow: hidden;
+  overflow-x: hidden;
   box-shadow: var(--shadow);
 }
 .lvpp-lightbox-close {
@@ -1410,6 +1427,7 @@ svg {
   bottom: 20px;
   transform: translateX(-50%) translateY(20px);
   z-index: 2147483646;
+  max-width: calc(100vw - 24px);
   background: #0f172a;
   color: #fff;
   border: 1px solid var(--border-strong);
@@ -1419,6 +1437,7 @@ svg {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-wrap: wrap;
   font-size: 13px;
   opacity: 0;
   pointer-events: none;
@@ -1458,6 +1477,58 @@ svg {
 .lvpp-junk-banner.is-danger {
   background: var(--red-soft);
   border-color: rgba(239, 68, 68, 0.45);
+}
+
+.lvpp-active-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lvpp-active-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+.lvpp-active-pill button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.lvpp-grid-card.is-extra {
+  border-style: dashed;
+  background: var(--bg-input);
+}
+
+.lvpp-list-card.is-extra {
+  margin-left: 20px;
+  border-style: dashed;
+  background: var(--bg-input);
+}
+
+.lvpp-compare-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+}
+
+.lvpp-mobile-deliv {
+  display: none;
 }
 .lvpp-junk-banner-text {
   color: var(--text);
@@ -1506,24 +1577,52 @@ svg {
     align-items: center;
   }
   .lvpp-table-row {
-    grid-template-columns: 44px minmax(0, 1fr) 96px;
-    gap: 8px;
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+    gap: 6px 8px;
+    align-items: start;
   }
   .lvpp-table-head {
     display: none;
   }
+  .lvpp-table-row .lvpp-thumb {
+    grid-column: 1 / 2;
+    grid-row: 1 / 2;
+  }
+  .lvpp-item-title-col {
+    grid-column: 2 / 3;
+    grid-row: 1 / 2;
+  }
+  .lvpp-price-cell {
+    grid-column: 3 / 4;
+    grid-row: 1 / 2;
+    align-self: start;
+  }
   .lvpp-deliv-cell {
     display: none;
   }
-  .lvpp-actions-cell {
-    grid-column: 3 / 4;
-    justify-content: flex-end;
+  .lvpp-mobile-deliv {
+    display: inline-block;
+    font-size: 11px;
+    color: var(--text-muted);
   }
   .lvpp-shop-cell {
     grid-column: 1 / 3;
+    grid-row: 2 / 3;
     flex-direction: row;
     align-items: center;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .lvpp-actions-cell {
+    grid-column: 3 / 4;
+    grid-row: 2 / 3;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 768px) {
+  .lvpp-header {
+    position: static;
   }
 }
 
@@ -1532,6 +1631,13 @@ svg {
     padding: 8px 10px;
     gap: 8px;
   }
+  /* 16px prevents iOS Safari auto-zoom on input focus */
+  .lvpp-input,
+  .lvpp-num-input,
+  .lvpp-shop-search,
+  .lvpp-local-filter-box .lvpp-input {
+    font-size: 16px;
+  }
   .lvpp-filter-inner {
     padding: 8px 10px;
   }
@@ -1539,8 +1645,11 @@ svg {
     flex-wrap: nowrap;
     overflow-x: auto;
     width: 100%;
-    padding-bottom: 2px;
+    padding-bottom: 4px;
+    padding-right: 18px;
     -webkit-overflow-scrolling: touch;
+    mask-image: linear-gradient(to right, #000 90%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 90%, transparent 100%);
   }
   .lvpp-list-card {
     grid-template-columns: 64px minmax(0, 1fr);
@@ -1561,8 +1670,21 @@ svg {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
   }
+  .lvpp-grid-card {
+    padding: 8px;
+  }
   .lvpp-grid-img {
-    height: 120px;
+    height: 118px;
+  }
+  .lvpp-grid-footer {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .lvpp-grid-footer .lvpp-price-main {
+    font-size: 14px;
+  }
+  .lvpp-compare-row {
+    flex-wrap: wrap;
   }
   .lvpp-home-card {
     padding: 18px;

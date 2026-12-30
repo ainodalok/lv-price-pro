@@ -1,30 +1,52 @@
-// Live DOM & HTML parser + URL builder for kurpirkt.lv
+// Hardened live DOM & HTML parser + URL builder for kurpirkt.lv
 
 import { extractSkus } from '../core/tokenizer.js';
+import { parseEuroNumber } from './salidzini.js';
 
 const PAGE_SIZE = 38;
 
-function absUrl(href, origin = 'https://www.kurpirkt.lv') {
-  if (!href) return '';
-  if (/^(?:https?:|data:)/i.test(href)) return href;
-  if (href.startsWith('//')) return `https:${href}`;
-  if (href.startsWith('/')) return `${origin}${href}`;
-  return `${origin}/${href}`;
+function absUrl(href, origin = 'https://www.kurpirkt.lv', allowDataImage = false) {
+  const s = String(href || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (allowDataImage && /^data:image\/(?:png|jpeg|webp|gif|svg\+xml);/i.test(s)) return s;
+  if (s.startsWith('//')) return `https:${s}`;
+  if (s.startsWith('/') && !s.startsWith('/\\')) return `${origin}${s}`;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return '';
+  return `${origin}/${s}`;
 }
 
-function parseEuroNumber(text) {
+function stableHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function extractShippingCost(text) {
   if (!text) return null;
-  const cleaned = String(text).replace(/\u00a0/g, ' ').replace(/\s+/g, '');
-  const m = cleaned.match(/(\d+(?:[.,]\d{1,2})?)/);
+  const s = String(text).replace(/\u00a0/g, ' ');
+  if (/bezmaksas/i.test(s)) {
+    if (/bezmaksas(?:\s+pieg[aā]de)?\s+(?:no|virs|pas[uū]t[iī]jumiem\s+virs)\s+\d/i.test(s)) {
+      return null;
+    }
+    return 0;
+  }
+  const m = s.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur\b)/i) || s.match(/€\s*(\d+(?:[.,]\d{1,2})?)/);
   if (!m) return null;
   const val = Number(m[1].replace(',', '.'));
-  return Number.isFinite(val) ? val : null;
+  return Number.isFinite(val) && val >= 0 ? val : null;
 }
+
+const USED_TITLE_RE =
+  /(?:^|[^a-zа-яāčēģīķļņšūž0-9])(?:lietot[aāisu]|atjaunot[aāisu]|used|refurbished|renewed|b\/u|б\/у)(?=$|[^a-zа-яāčēģīķļņšūž0-9])/i;
 
 export const kurpirktAdapter = {
   id: 'kurpirkt',
   name: 'KurPirkt.lv',
-  shortBadge: 'K',
+  supportsRatings: false,
   pageSize: PAGE_SIZE,
 
   matchesHost(hostname) {
@@ -67,7 +89,7 @@ export const kurpirktAdapter = {
 
   buildSearchUrl(query, hashPayload = '', serverMinPrice = null) {
     let url = `/cena.php?q=${encodeURIComponent(query)}`;
-    if (serverMinPrice != null && serverMinPrice > 0) {
+    if (serverMinPrice != null && serverMinPrice >= 1) {
       url += `&p1=${encodeURIComponent(Math.floor(serverMinPrice))}`;
     }
     return hashPayload ? `${url}#${hashPayload}` : url;
@@ -77,7 +99,7 @@ export const kurpirktAdapter = {
     const u = new URL(baseUrlObj.href);
     u.hash = '';
     u.searchParams.delete('page');
-    if (minPrice != null && minPrice > 0) {
+    if (minPrice != null && minPrice >= 1) {
       u.searchParams.set('p1', String(Math.floor(minPrice)));
     } else {
       u.searchParams.delete('p1');
@@ -96,28 +118,30 @@ export const kurpirktAdapter = {
     return u.toString();
   },
 
-  buildVariantSearchUrl(variantQuery, origin = 'https://www.kurpirkt.lv') {
-    return `${origin}/cena.php?q=${encodeURIComponent(variantQuery)}`;
+  buildVariantSearchUrl(variantQuery, origin = 'https://www.kurpirkt.lv', serverMinPrice = null) {
+    let url = `${origin}/cena.php?q=${encodeURIComponent(variantQuery)}`;
+    if (serverMinPrice != null && serverMinPrice >= 1) {
+      url += `&p1=${encodeURIComponent(Math.floor(serverMinPrice))}`;
+    }
+    return url;
   },
 
   buildCrossSiteUrl(query, hashPayload = '', serverMinPrice = null) {
     let url = `https://www.salidzini.lv/cena?q=${encodeURIComponent(query)}`;
-    if (serverMinPrice != null && serverMinPrice > 0) {
+    if (serverMinPrice != null && serverMinPrice >= 1) {
       url += `&cn=${encodeURIComponent(Math.floor(serverMinPrice))}`;
     }
     return hashPayload ? `${url}#${hashPayload}` : url;
   },
 
   parseDocument(doc, sourceUrl = window.location.href) {
-    const origin = new URL(sourceUrl).origin;
-    const blocks = doc.querySelectorAll('.main_container .precebloks, .precebloks');
-    const seenBlocks = new Set();
+    const urlObj = new URL(sourceUrl);
+    const origin = urlObj.origin;
+    const currentPageNum = this.getCurrentPageNumber(doc, urlObj);
+    const blocks = doc.querySelectorAll('.precebloks');
     const items = [];
 
-    blocks.forEach((block, idx) => {
-      if (seenBlocks.has(block)) return;
-      seenBlocks.add(block);
-
+    blocks.forEach((block) => {
       const card = block.querySelector('.oneproduct') || block;
       const productLink = card.querySelector(':scope > a[href]') || card.querySelector('a[href*="/out.php"]');
       if (!productLink) return;
@@ -126,26 +150,22 @@ export const kurpirktAdapter = {
       const h2 = productLink.querySelector('.title h2') || productLink.querySelector('h2');
       if (!h2) return;
 
-      // Detect "Lietots" (used) red span inside h2 or text
       const hasRedUsed = Array.from(h2.querySelectorAll('span')).some((sp) =>
         /lietot/i.test(sp.textContent || '')
       );
       const title = (h2.textContent || '').replace(/\s+/g, ' ').trim();
       if (!title) return;
 
-      const isUsed = hasRedUsed || /\blietot[as]\b|\bused\b|\brefurbished\b|\batjaunot[as]\b/i.test(title);
+      const isUsed = hasRedUsed || USED_TITLE_RE.test(title);
 
-      // Promoted ("Ieskaties") detection
       const isSponsored =
         Boolean(block.querySelector('img[src*="ieskaties"]')) ||
         Boolean(card.querySelector('.campaignprice, .campaignname, .campaignimage')) ||
         (!block.hasAttribute('itemprop') && /[?&]cid=/.test(href));
 
-      // Category breadcrumb
       const pathEl = productLink.querySelector('.path');
       const category = (pathEl?.textContent || '').replace(/\s+/g, ' ').trim();
 
-      // Shop name & URL & logo
       const shopWrap = card.querySelector('.shop');
       const sellerSpan = shopWrap?.querySelector('span[itemprop="seller"]');
       const shopAnchor =
@@ -154,21 +174,16 @@ export const kurpirktAdapter = {
       const shop = (sellerSpan?.textContent || shopAnchor?.textContent || '')
         .replace(/\s+/g, ' ')
         .trim() || 'Nezināms';
-      const shopUrl = absUrl(shopAnchor?.getAttribute('href') || '', origin);
-      const logoImg = shopWrap?.querySelector('img.veikals_logo');
-      const shopLogo = logoImg ? absUrl(logoImg.getAttribute('src') || '', origin) : '';
+      const shopUrl = absUrl(shopAnchor?.getAttribute('href') || '', origin, false);
 
-      // Price
       const priceSpan = card.querySelector('.price [itemprop="price"]');
       const priceContainer = card.querySelector('.price, .campaignprice');
-      const price = parseEuroNumber(priceSpan?.textContent || priceContainer?.textContent);
+      const price = parseEuroNumber(priceSpan?.textContent?.trim() || priceContainer?.textContent);
 
-      // Image
       const imgEl = productLink.querySelector('.image img.resimg, img.resimg');
       const rawImg = imgEl?.getAttribute('src') || '';
-      const image = rawImg && !rawImg.includes('no_image') ? absUrl(rawImg, origin) : '';
+      const image = rawImg && !rawImg.includes('no_image') ? absUrl(rawImg, origin, true) : '';
 
-      // Stock
       const stockEl = shopWrap?.querySelector('.stock');
       let stockText = '';
       let inStock = false;
@@ -176,30 +191,28 @@ export const kurpirktAdapter = {
         const rawStock = (stockEl.textContent || '').replace(/^Noliktavā:\s*/i, '').replace(/\s+/g, ' ').trim();
         if (rawStock) {
           stockText = rawStock;
-          inStock = !/^0$|^nav$/i.test(rawStock);
+          inStock = !/^(?:0(?=$|[^0-9])|nav(?=$|[^a-zа-я])|p[eē]c\s+pas[uū]t|out\s+of\s+stock)/i.test(rawStock);
         }
       }
 
-      // Delivery
       const delivEl = shopWrap?.querySelector('.delivery');
       let deliveryCost = null;
-      let deliverySummary = '';
       const summaryParts = [];
       if (delivEl) {
         const delivText = (delivEl.textContent || '').replace(/\s+/g, ' ').trim();
-        const costMatch = delivText.match(/(\d+(?:[.,]\d{1,2})?)\s*€/);
-        if (costMatch) {
-          deliveryCost = Number(costMatch[1].replace(',', '.'));
-          summaryParts.push(`🚚 no ${deliveryCost.toFixed(2).replace(/\.00$/, '')}€`);
-        } else if (/bezmaksas/i.test(delivText)) {
-          deliveryCost = 0;
-          summaryParts.push('🚚 0€');
+        deliveryCost = extractShippingCost(delivText);
+        if (deliveryCost != null) {
+          summaryParts.push(
+            deliveryCost === 0
+              ? '🚚 0€'
+              : `🚚 no ${deliveryCost.toFixed(2).replace(/\.00$/, '')}€`
+          );
         }
       }
       if (stockText) {
         summaryParts.push(`📦 ${stockText}`);
       }
-      deliverySummary = summaryParts.join('  ');
+      const deliverySummary = summaryParts.join('  ');
 
       const badges = [];
       if (isUsed) {
@@ -207,16 +220,17 @@ export const kurpirktAdapter = {
       }
 
       const pidMatch = href.match(/[?&]pid=(\d+)/i);
-      const id = pidMatch ? `k_${pidMatch[1]}` : `k_${idx}_${shop}_${price}`;
+      const id = pidMatch
+        ? `${isSponsored ? 'k_ad_' : 'k_'}${pidMatch[1]}`
+        : `k_${stableHash(`${shop}|${href}|${title}|${price}`)}`;
 
       items.push({
         id,
         source: 'kurpirkt',
         title,
-        url: absUrl(href, origin),
+        url: absUrl(href, origin, false),
         shop,
         shopUrl,
-        shopLogo,
         rating: null,
         reviews: '',
         price,
@@ -229,8 +243,6 @@ export const kurpirktAdapter = {
         isUsed,
         skus: extractSkus(title),
         deliveryCost,
-        deliveryDays: null,
-        pickupDays: null,
         stockText,
         inStock,
         deliverySpeed: null,
@@ -238,10 +250,8 @@ export const kurpirktAdapter = {
       });
     });
 
-    // Totals, price range hints & pagination
     let totalItems = items.length;
-    let totalPages = 1;
-    let totalShops = null;
+    let totalPages = currentPageNum;
     let siteLowPrice = null;
     let siteHighPrice = null;
 
@@ -249,8 +259,6 @@ export const kurpirktAdapter = {
     if (headCount) {
       const offerCount = headCount.querySelector('[itemprop="offerCount"]')?.textContent;
       if (offerCount) totalItems = Number(offerCount.replace(/\s+/g, '')) || totalItems;
-      const shopsMatch = (headCount.textContent || '').match(/(\d[\d\s]*)\s*veikal/i);
-      if (shopsMatch) totalShops = Number(shopsMatch[1].replace(/\s+/g, '')) || null;
       const lowEl = headCount.querySelector('[itemprop="lowPrice"]');
       const highEl = headCount.querySelector('[itemprop="highPrice"]');
       if (lowEl) siteLowPrice = parseEuroNumber(lowEl.textContent);
@@ -262,34 +270,31 @@ export const kurpirktAdapter = {
       const pagingText = pagingEl.textContent || '';
       const pagesMatch = pagingText.match(/\((\d+)\s*lapa/i);
       if (pagesMatch) {
-        totalPages = Math.max(1, Number(pagesMatch[1]));
+        totalPages = Math.max(currentPageNum, Number(pagesMatch[1]));
       } else {
-        let maxPage = 1;
+        let maxPage = currentPageNum;
         pagingEl.querySelectorAll('a[href*="page="]').forEach((a) => {
           const m = (a.getAttribute('href') || '').match(/page=(\d+)/);
           if (m) maxPage = Math.max(maxPage, Number(m[1]));
         });
         totalPages = maxPage;
       }
-      // Kurpirkt caps paginated count (e.g. kopā: 1000 -> 26 lapas)
-      const kopaMatch = pagingText.match(/kopā:\s*(\d[\d\s]*)/i);
+      const kopaMatch = pagingText.match(/kopā:\s*(\d+(?:\s+\d+)*)/i);
       if (kopaMatch && totalItems === items.length) {
         totalItems = Number(kopaMatch[1].replace(/\s+/g, '')) || totalItems;
       }
     }
 
-    // Related searches
     const relatedSearches = [];
     doc.querySelectorAll('.othersearch a[href]').forEach((a) => {
       const label = (a.textContent || '').trim();
-      const href = absUrl(a.getAttribute('href') || '', origin);
+      const href = absUrl(a.getAttribute('href') || '', origin, false);
       if (label && href) relatedSearches.push({ label, href });
     });
 
-    // Native toggles (e.g., show accessories #head_showacc)
     const nativeToggles = [];
     doc.querySelectorAll('#head_showacc a[href]').forEach((a) => {
-      const href = absUrl(a.getAttribute('href') || '', origin);
+      const href = absUrl(a.getAttribute('href') || '', origin, false);
       if (href) nativeToggles.push({ label: 'Parādīt aksesuārus (KurPirkt)', href });
     });
 
@@ -297,7 +302,6 @@ export const kurpirktAdapter = {
       items,
       totalItems,
       totalPages,
-      totalShops,
       siteLowPrice,
       siteHighPrice,
       relatedSearches: relatedSearches.slice(0, 12),

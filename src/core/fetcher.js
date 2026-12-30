@@ -1,10 +1,28 @@
-// Polite multi-page same-origin HTML loader + smart query variant expander
-// Immediately halts and reports if Cloudflare / CAPTCHA / rate-limit is encountered.
+// Hardened polite multi-page same-origin HTML loader + smart query variant expander
+// - Zero null-deref on abort(), zero zombie parallel loops during sleep()
+// - Monotonic requestId ownership prevents stale responses or finally-blocks from clobbering active fetches
+// - Immediately halts and reports on Cloudflare / CAPTCHA / 403 / 429 / 503
 
 import { isChallengeResponse } from './safety.js';
 import { generateQueryVariants } from './tokenizer.js';
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function abortableSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 export class PageLoader {
   constructor(adapter, baseUrlObj) {
@@ -13,6 +31,7 @@ export class PageLoader {
     this.loadedPages = new Set();
     this.loadedVariants = new Set();
     this.controller = null;
+    this.requestId = 0;
     this.isLoading = false;
     this.lastError = null;
   }
@@ -21,10 +40,6 @@ export class PageLoader {
     this.loadedPages.add(pageNum);
   }
 
-  /**
-   * Switch loader to a new upstream URL (e.g., server-side min price ?p1=500 / ?cn=500)
-   * and reset tracked page numbers for that URL.
-   */
   setBaseUrl(newUrl) {
     this.abort();
     this.baseUrlObj = new URL(newUrl, this.baseUrlObj.origin);
@@ -33,11 +48,17 @@ export class PageLoader {
   }
 
   abort() {
-    if (this.controller) {
-      this.controller.abort();
-      this.controller = null;
-    }
+    this.requestId++;
+    const ctrl = this.controller;
+    this.controller = null;
     this.isLoading = false;
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   async fetchHtml(url, signal) {
@@ -69,33 +90,84 @@ export class PageLoader {
   }
 
   /**
-   * Fetch a range of upstream pages sequentially with a polite delay (320ms)
-   * so we never hammer salidzini.lv or kurpirkt.lv. Immediately stops on challenge/rate-limit.
+   * Fetch a single URL safely without mutating `loadedPages` or `baseUrlObj` (used by atomic server jumps).
    */
-  async loadPages(pageNumbers, onPageData, onProgress, onError) {
+  async fetchSingleUrl(url, onProgress, onError) {
+    this.abort();
+    const ctrl = new AbortController();
+    const myReqId = ++this.requestId;
+    this.controller = ctrl;
+    this.isLoading = true;
+    this.lastError = null;
+
+    try {
+      onProgress?.({ current: 0, total: 1, pageNum: 1, status: 'Загрузка с сервера...' });
+      const { doc, finalUrl } = await this.fetchHtml(url, ctrl.signal);
+      if (ctrl.signal.aborted || this.requestId !== myReqId) {
+        return { parsed: null, finalUrl: url, aborted: true, stoppedByError: false };
+      }
+      const parsed = this.adapter.parseDocument(doc, finalUrl);
+      onProgress?.({ current: 1, total: 1, pageNum: 1, status: 'Загружено' });
+      return { parsed, finalUrl, aborted: false, stoppedByError: false };
+    } catch (err) {
+      if (err?.name === 'AbortError' || ctrl.signal.aborted || this.requestId !== myReqId) {
+        return { parsed: null, finalUrl: url, aborted: true, stoppedByError: false };
+      }
+      this.lastError = {
+        isChallenge: Boolean(err?.isChallenge),
+        isPageCap: false,
+        status: err?.status || null,
+        pageNum: 1,
+        url: err?.url || url,
+        message: String(err?.message || err),
+      };
+      onError?.(this.lastError);
+      return { parsed: null, finalUrl: url, aborted: false, stoppedByError: true };
+    } finally {
+      if (this.requestId === myReqId) {
+        this.isLoading = false;
+        this.controller = null;
+      }
+    }
+  }
+
+  /**
+   * Fetch a range of upstream pages sequentially with polite 320ms delay.
+   * Immediately halts on abort, challenge, rate-limit, or empty server page cap.
+   */
+  async loadPages(pageNumbers, onPageData, onProgress, onError, options = {}) {
     const toFetch = pageNumbers.filter((p) => p >= 1 && !this.loadedPages.has(p));
-    if (toFetch.length === 0) return { stoppedByError: false, reachedEnd: false };
+    if (toFetch.length === 0) return { stoppedByError: false, reachedEnd: false, aborted: false };
 
     this.abort();
-    this.controller = new AbortController();
+    const ctrl = new AbortController();
+    const myReqId = ++this.requestId;
+    this.controller = ctrl;
     this.isLoading = true;
     this.lastError = null;
 
     let done = 0;
     let stoppedByError = false;
     let reachedEnd = false;
+    let aborted = false;
 
     try {
       for (const pageNum of toFetch) {
-        if (this.controller.signal.aborted) break;
+        if (ctrl.signal.aborted || this.requestId !== myReqId) {
+          aborted = true;
+          break;
+        }
         const url = this.adapter.buildPageUrl(pageNum, this.baseUrlObj);
         onProgress?.({ current: done, total: toFetch.length, pageNum, status: `Загрузка стр. ${pageNum}...` });
 
         try {
-          const { doc, finalUrl } = await this.fetchHtml(url, this.controller.signal);
+          const { doc, finalUrl } = await this.fetchHtml(url, ctrl.signal);
+          if (ctrl.signal.aborted || this.requestId !== myReqId) {
+            aborted = true;
+            break;
+          }
           const parsed = this.adapter.parseDocument(doc, finalUrl);
 
-          // If a higher page returns 0 organic items (e.g. server-side pagination cap), stop cleanly
           const organicCount = (parsed.items || []).filter((i) => !i.isSponsored).length;
           if (pageNum > 1 && organicCount === 0) {
             reachedEnd = true;
@@ -112,10 +184,14 @@ export class PageLoader {
 
           this.loadedPages.add(pageNum);
           done++;
-          onPageData?.(parsed, pageNum);
+          const shouldStop = onPageData?.(parsed, pageNum);
           onProgress?.({ current: done, total: toFetch.length, pageNum, status: `Загружено ${done}/${toFetch.length}` });
+          if (shouldStop === true) break;
         } catch (err) {
-          if (err?.name === 'AbortError') break;
+          if (err?.name === 'AbortError' || ctrl.signal.aborted || this.requestId !== myReqId) {
+            aborted = true;
+            break;
+          }
           stoppedByError = true;
           this.lastError = {
             isChallenge: Boolean(err?.isChallenge),
@@ -126,46 +202,61 @@ export class PageLoader {
             message: String(err?.message || err),
           };
           onError?.(this.lastError);
-          break; // Immediately halt — never hammer on 403/429/503/Cloudflare/error!
+          break;
         }
 
-        if (done < toFetch.length && !this.controller.signal.aborted) {
-          await sleep(320);
+        if (done < toFetch.length && !ctrl.signal.aborted && this.requestId === myReqId) {
+          await abortableSleep(options.delayMs ?? 320, ctrl.signal);
         }
       }
     } finally {
-      this.isLoading = false;
+      if (this.requestId === myReqId) {
+        this.isLoading = false;
+        this.controller = null;
+      }
     }
 
-    return { stoppedByError, reachedEnd };
+    return { stoppedByError, reachedEnd, aborted: aborted || ctrl.signal.aborted };
   }
 
   /**
-   * Fetch smart joined/split query variants (e.g., "rtx 4070" <-> "rtx4070", "8 gb" <-> "8gb")
-   * and feed their first page into the results pool!
+   * Fetch smart joined/split query variants (e.g., "rtx 4070" <-> "rtx4070", "8 gb" <-> "8gb"),
+   * preserving active serverMinPrice (`cn=` / `p1=`).
    */
-  async loadQueryVariants(baseQuery, onVariantData, onProgress, onError) {
+  async loadQueryVariants(baseQuery, onVariantData, onProgress, onError, serverMinPrice = null) {
     const allVariants = generateQueryVariants(baseQuery);
     const baseNorm = (baseQuery || '').trim().toLowerCase();
     const extras = allVariants.filter(
       (v) => v.toLowerCase() !== baseNorm && !this.loadedVariants.has(v.toLowerCase())
     );
-    if (extras.length === 0) return { fetched: 0, variants: [] };
+    if (extras.length === 0) return { fetched: 0, variants: [], stoppedByError: false, aborted: false };
 
     this.abort();
-    this.controller = new AbortController();
+    const ctrl = new AbortController();
+    const myReqId = ++this.requestId;
+    this.controller = ctrl;
     this.isLoading = true;
     this.lastError = null;
 
     let done = 0;
+    let stoppedByError = false;
+    let aborted = false;
     const fetchedVariants = [];
+
     try {
       for (const variant of extras) {
-        if (this.controller.signal.aborted) break;
-        const url = this.adapter.buildVariantSearchUrl(variant, this.baseUrlObj.origin);
+        if (ctrl.signal.aborted || this.requestId !== myReqId) {
+          aborted = true;
+          break;
+        }
+        const url = this.adapter.buildVariantSearchUrl(variant, this.baseUrlObj.origin, serverMinPrice);
         onProgress?.({ current: done, total: extras.length, status: `Добор варианта «${variant}»...` });
         try {
-          const { doc, finalUrl } = await this.fetchHtml(url, this.controller.signal);
+          const { doc, finalUrl } = await this.fetchHtml(url, ctrl.signal);
+          if (ctrl.signal.aborted || this.requestId !== myReqId) {
+            aborted = true;
+            break;
+          }
           const parsed = this.adapter.parseDocument(doc, finalUrl);
           this.loadedVariants.add(variant.toLowerCase());
           fetchedVariants.push(variant);
@@ -173,7 +264,11 @@ export class PageLoader {
           onVariantData?.(parsed, variant);
           onProgress?.({ current: done, total: extras.length, status: `Вариант «${variant}» загружен` });
         } catch (err) {
-          if (err?.name === 'AbortError') break;
+          if (err?.name === 'AbortError' || ctrl.signal.aborted || this.requestId !== myReqId) {
+            aborted = true;
+            break;
+          }
+          stoppedByError = true;
           this.lastError = {
             isChallenge: Boolean(err?.isChallenge),
             status: err?.status || null,
@@ -181,16 +276,18 @@ export class PageLoader {
             message: String(err?.message || err),
           };
           onError?.(this.lastError);
-          if (err?.isChallenge) break;
-          done++;
+          break;
         }
-        if (done < extras.length && !this.controller.signal.aborted) {
-          await sleep(360);
+        if (done < extras.length && !ctrl.signal.aborted && this.requestId === myReqId) {
+          await abortableSleep(360, ctrl.signal);
         }
       }
     } finally {
-      this.isLoading = false;
+      if (this.requestId === myReqId) {
+        this.isLoading = false;
+        this.controller = null;
+      }
     }
-    return { fetched: fetchedVariants.length, variants: fetchedVariants };
+    return { fetched: fetchedVariants.length, variants: fetchedVariants, stoppedByError, aborted };
   }
 }

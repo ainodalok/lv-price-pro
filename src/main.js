@@ -1,14 +1,16 @@
-// Entry point for Extension content script & Userscript
+// Hardened entry point for Extension content script & Userscript
+// - Module-scoped mount guard (not spoofable by host-page scripts)
+// - Never hides Cloudflare / CAPTCHA / anti-bot verification or active GDPR cookie-consent overlays
 
 import { detectAdapter } from './adapters/index.js';
-import { isChallengeDocument } from './core/safety.js';
+import { hasBlockingConsentOverlay, isChallengeDocument } from './core/safety.js';
 import { LvPriceProApp } from './ui/app.js';
 import { STYLES_CSS } from './ui/styles.inline.js';
 
-function bootstrap() {
-  if (window.__LV_PRICE_PRO_MOUNTED__) return;
+let isMounted = false;
 
-  // NEVER mount or hide the page if Cloudflare / CAPTCHA / anti-bot verification is shown!
+function tryMount() {
+  if (isMounted) return;
   if (isChallengeDocument(document)) return;
 
   const adapter = detectAdapter(window.location.hostname);
@@ -18,8 +20,25 @@ function bootstrap() {
   const pageType = adapter.detectPageType(document, urlObj);
   if (pageType === 'other') return;
 
-  window.__LV_PRICE_PRO_MOUNTED__ = true;
+  // If a GDPR consent dialog is currently covering the screen, wait for the user to dismiss it
+  // instead of hiding the consent overlay under `body { display: none }`!
+  if (hasBlockingConsentOverlay(document)) {
+    const obs = new MutationObserver(() => {
+      if (!hasBlockingConsentOverlay(document)) {
+        obs.disconnect();
+        tryMount();
+      }
+    });
+    obs.observe(document.body || document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'class'],
+    });
+    return;
+  }
 
+  isMounted = true;
   const initialParsed = pageType === 'results' ? adapter.parseDocument(document, window.location.href) : null;
   const app = new LvPriceProApp(adapter, pageType, initialParsed, STYLES_CSS);
   app.mount().catch((err) => {
@@ -29,7 +48,7 @@ function bootstrap() {
 }
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
+  document.addEventListener('DOMContentLoaded', tryMount, { once: true });
 } else {
-  bootstrap();
+  tryMount();
 }

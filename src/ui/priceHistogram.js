@@ -1,5 +1,5 @@
 // Compact interactive price distribution histogram ("Accessory killer")
-// Pure DOM APIs (zero innerHTML)
+// Handles single-price edge case (min === max), fractional low prices, and priceMax conflict guards.
 
 import { h } from './dom.js';
 
@@ -8,27 +8,29 @@ export function renderHistogramNode(histogram, priceMin, priceMax, fmtPrice) {
     return h('div', { className: 'lvpp-muted lvpp-small' }, 'Нет данных о ценах');
   }
 
+  const preserveDecimals = histogram.max < 10;
+
   const barNodes = histogram.buckets.map((b) => {
     const pct = Math.max(6, Math.round((b.count / histogram.maxCount) * 100));
     const inRange =
       (priceMin == null || b.to >= priceMin) &&
       (priceMax == null || b.from <= priceMax);
-    const fromVal = Math.floor(b.from);
-    const toVal = Math.ceil(b.to);
-    const tooltip = `${fmtPrice(b.from)} – ${fmtPrice(b.to)}: ${b.count} шт. (клик — отсечь ниже ${fromVal} €)`;
+    const fromVal = preserveDecimals ? Math.round(b.from * 100) / 100 : Math.floor(b.from);
+    const tooltip = `${fmtPrice(b.from)} – ${fmtPrice(b.to)}: ${b.count} шт. (клик — отсечь ниже ${fmtPrice(fromVal)})`;
     return h('button', {
       type: 'button',
       className: `lvpp-hist-bar ${inRange ? 'is-in' : 'is-out'}`,
       style: { height: `${b.count === 0 ? 3 : pct}%` },
-      dataset: { histFrom: fromVal, histTo: toVal },
+      dataset: { histFrom: fromVal },
       title: tooltip,
       'aria-label': tooltip,
     });
   });
 
-  // Only suggest cutting cheap outliers if there are actually items currently visible below suggestedMin
+  // Only suggest cutting cheap outliers if cheap items are visible AND priceMax wouldn't contradict it
   const hasVisibleCheap =
     histogram.suggestedMin != null &&
+    (priceMax == null || priceMax > histogram.suggestedMin) &&
     histogram.buckets.some(
       (b) => b.count > 0 && b.from < histogram.suggestedMin && (priceMin == null || b.to > priceMin)
     );

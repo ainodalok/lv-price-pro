@@ -19,7 +19,9 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      width: 330px;
+      min-width: 310px;
+      width: 100%;
+      max-width: 380px;
       background: var(--bg);
       color: var(--text);
       font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -63,7 +65,7 @@
       border: 1px solid #37455c;
       background: #0b0f14;
       color: var(--text);
-      font-size: 13px;
+      font-size: 14px;
       outline: none;
     }
     .input:focus { border-color: var(--accent); }
@@ -93,6 +95,17 @@
       color: #fff;
     }
     .btn-both:hover { background: #2563eb; }
+    .notice {
+      display: none;
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 7px;
+      background: rgba(245,158,11,0.14);
+      border: 1px solid rgba(245,158,11,0.4);
+      color: var(--amber);
+      font-size: 11.5px;
+    }
+    .notice.is-show { display: block; }
     .stats {
       margin-top: 12px;
       padding: 10px;
@@ -119,7 +132,7 @@
 </head>
 <body>
   <div class="head">
-    <div class="brand">LV Price Pro <span class="pill">v1.0</span></div>
+    <div class="brand">LV Price Pro <span class="pill">v{{VERSION}}</span></div>
     <label class="toggle">
       <input type="checkbox" id="enabled-chk" checked />
       <span>Включён</span>
@@ -140,6 +153,10 @@
       <button type="button" class="btn btn-both" id="btn-both">Открыть оба сайта ↗</button>
     </div>
   </form>
+
+  <div class="notice" id="disabled-notice">
+    Интерфейс сейчас выключен — фильтры и операторы заработают после включения тумблера выше.
+  </div>
 
   <div class="stats">
     <span>В ЧС: <b id="bl-count">0</b></span>

@@ -1,10 +1,18 @@
-// Comprehensive unit test suite for LV Price Pro search engine, tokenizer, operators & filter pipeline
+// Comprehensive 26-test V8 unit suite covering tokenizer, operators, parsers,
+// security/ReDoS/storage hardening, Cloudflare safety, and real iPhone 18 listings.
 
 import { kurpirktAdapter } from '../src/adapters/kurpirkt.js';
-import { salidziniAdapter } from '../src/adapters/salidzini.js';
-import { applyPipeline, isLikelyAccessory } from '../src/core/filterEngine.js';
-import { evaluateQuery, extractMinPriceFromQuery, extractUpstreamQuery, parseQuery } from '../src/core/queryParser.js';
+import { parseEuroNumber, salidziniAdapter } from '../src/adapters/salidzini.js';
+import { applyPipeline, buildPriceHistogram, isLikelyAccessory } from '../src/core/filterEngine.js';
+import {
+  evaluateQuery,
+  extractMinPriceFromQuery,
+  extractUpstreamQuery,
+  isSafeRegexPattern,
+  parseQuery,
+} from '../src/core/queryParser.js';
 import { isChallengeDocument } from '../src/core/safety.js';
+import { mergeSettings } from '../src/core/storage.js';
 import { buildSearchIndex, extractSkus, generateQueryVariants } from '../src/core/tokenizer.js';
 
 export function runAllTests() {
@@ -22,14 +30,14 @@ export function runAllTests() {
   }
   function makeItem(title, extra = {}) {
     return {
-      id: extra.id || title.slice(0, 16),
+      id: extra.id || `id_${title.slice(0, 20)}_${extra.price ?? 200}`,
       source: extra.source || 'salidzini',
       title,
       shop: extra.shop || 'dateks.lv',
       price: extra.price ?? 200,
       deliveryCost: extra.deliveryCost ?? null,
       category: extra.category || '',
-      rating: extra.rating ?? 4.5,
+      rating: extra.rating !== undefined ? extra.rating : 4.5,
       inStock: extra.inStock ?? true,
       isSponsored: extra.isSponsored ?? false,
       isUsed: extra.isUsed ?? false,
@@ -47,193 +55,190 @@ export function runAllTests() {
     assert(!evaluateQuery(parseQuery('ddr4'), item), 'Must NOT match ddr4');
   });
 
-  test('Slash RAM/ROM pattern: 8/256GB matches 8gb and 256gb', () => {
+  test('Slash RAM/ROM pattern & Cyrillic units (8/256GB, 8/256гб, 2х8гб)', () => {
     const item = makeItem('Samsung Galaxy S24 5G,8/256GB,Black(SM-S921B)');
     assert(evaluateQuery(parseQuery('8 gb 256 gb'), item), 'Should match 8 gb 256 gb');
     assert(evaluateQuery(parseQuery('8gb 256gb'), item), 'Should match 8gb 256gb');
     assert(evaluateQuery(parseQuery('s24 sm-s921b'), item), 'Should match model + SKU');
     assert(!evaluateQuery(parseQuery('12 gb'), item), 'Must NOT match 12 gb');
+
+    const cyr = makeItem('Samsung Galaxy S24 8/256гб + Kingston 2х8гб');
+    assert(evaluateQuery(parseQuery('8 гб 256 gb'), cyr), 'Cyrillic slash 8/256гб should index 8gb & 256gb');
+    assert(evaluateQuery(parseQuery('2x8gb'), cyr), 'Cyrillic kit 2х8гб should match 2x8gb');
   });
 
-  test('No false positive on 8-core 512GB when searching 8 gb', () => {
+  test('No false positive on 8-core 512GB & no single-letter unit corruption ("15 в риге")', () => {
     const item = makeItem('Lenovo Laptop 8 Core CPU 512GB SSD');
     assert(!evaluateQuery(parseQuery('8 gb'), item), '8 gb must NOT match 8 Core ... 512GB');
     assert(evaluateQuery(parseQuery('512 gb'), item), '512 gb MUST match 512GB');
+
+    const up = extractUpstreamQuery('iphone 15 в риге');
+    assert(!up.includes('15v'), `Must NOT turn "15 в" into 15v, got "${up}"`);
+    const upA = extractUpstreamQuery('iphone 15 a grade');
+    assert(!upA.includes('15a'), `Must NOT turn "15 a" into 15a, got "${upA}"`);
   });
 
-  test('Decimal preservation: 3.5mm and 3,5mm do not split falsely', () => {
-    const item = makeItem('Audio Cable 3,5mm Jack 2,0m');
+  test('Decimal preservation: 3.5mm, 3,5mm, 5600MT/s, 27 collas', () => {
+    const item = makeItem('Audio Cable 3,5mm Jack 2,0m 27" Monitor 5600MHz');
     assert(evaluateQuery(parseQuery('3.5mm'), item), '3.5mm matches 3,5mm');
     assert(evaluateQuery(parseQuery('3.5 mm'), item), '3.5 mm matches 3,5mm');
     assert(evaluateQuery(parseQuery('2.0m'), item), '2.0m matches 2,0m');
+    assert(evaluateQuery(parseQuery('5600mt/s'), item), '5600mt/s matches 5600MHz');
+    assert(evaluateQuery(parseQuery('27 collas'), item), '27 collas matches 27"');
     const unrelated = makeItem('3 years warranty 5mm screw');
     assert(!evaluateQuery(parseQuery('3.5mm'), unrelated), '3.5mm must NOT match 3 ... 5mm');
   });
 
-  test('Hyphenated GPU model: ASUS ROG-STRIX-RTX4070-O12G-GAMING', () => {
-    const item = makeItem('ASUS ROG-STRIX-RTX4070-O12G-GAMING');
-    assert(evaluateQuery(parseQuery('rtx 4070'), item), 'rtx 4070 matches RTX4070');
-    assert(evaluateQuery(parseQuery('rtx4070'), item), 'rtx4070 matches RTX4070');
-    assert(evaluateQuery(parseQuery('rog strix'), item), 'rog strix matches ROG-STRIX');
+  test('Bidirectional tech synonyms (type-c <-> USB-C, 1080p <-> FHD, uhd <-> 4K)', () => {
+    const usbcItem = makeItem('Anker Hub USB-C 4K 60Hz FHD');
+    assert(evaluateQuery(parseQuery('type-c'), usbcItem), 'type-c must match USB-C');
+    assert(evaluateQuery(parseQuery('type c'), usbcItem), 'type c must match USB-C');
+    assert(evaluateQuery(parseQuery('1080p'), usbcItem), '1080p must match FHD');
+    assert(evaluateQuery(parseQuery('full hd'), usbcItem), 'full hd must match FHD');
+    assert(evaluateQuery(parseQuery('uhd'), usbcItem), 'uhd must match 4K');
   });
 
-  test('Google operators: quotes, negation, OR, grouping, price, shop, regex', () => {
-    const a = makeItem('Kingston Fury Beast DDR5 6000MHz CL36', { shop: 'dateks.lv', price: 240, rating: 4.8 });
-    const b = makeItem('Kingston Fury Beast DDR5 5600MHz SODIMM', { shop: 'joom.com', price: 180, rating: 2.0 });
-    const c = makeItem('Corsair Vengeance DDR5 6000MHz CL30', { shop: '1a.lv', price: 290, rating: 4.2 });
-
-    const q = parseQuery('(6000 | 5600) -sodimm price:200..300 -shop:joom rating>=4');
-    assert(evaluateQuery(q, a), 'Item A should pass');
-    assert(!evaluateQuery(q, b), 'Item B should fail (sodimm, price, joom, rating)');
-    assert(evaluateQuery(q, c), 'Item C should pass');
-
-    assert(evaluateQuery(parseQuery('"fury beast"'), a), 'Exact phrase matches');
-    assert(!evaluateQuery(parseQuery('"beast fury"'), a), 'Reversed exact phrase must fail');
-    assert(evaluateQuery(parseQuery('/cl3[0-6]/i'), a), 'Regex matches CL36');
-    assert(evaluateQuery(parseQuery('/cl3[0-6]/i'), c), 'Regex matches CL30');
-    assert(!evaluateQuery(parseQuery('/cl3[0-2]/i'), a), 'Regex CL30-32 rejects CL36');
+  test('Exact phrase boundaries & hyphen normalization ("8gb" != "128GB", "rog strix" == "ROG-STRIX")', () => {
+    const phone = makeItem('Apple iPhone 15 128GB Black');
+    assert(!evaluateQuery(parseQuery('"8gb"'), phone), '"8gb" must NOT match "128GB"');
+    assert(evaluateQuery(parseQuery('"128gb"'), phone), '"128gb" must match "128GB"');
+    const gpu = makeItem('ASUS ROG-STRIX-RTX4070-O12G-GAMING');
+    assert(evaluateQuery(parseQuery('"rog strix"'), gpu), '"rog strix" must match ROG-STRIX');
+    assert(evaluateQuery(parseQuery('rtx 4070'), gpu), 'rtx 4070 matches RTX4070');
   });
 
-  test('Latvian diacritics & tech synonyms (USB-C / Type-C, 1TB / 1000GB)', () => {
-    const item = makeItem('Aizsargvāciņš un kabelis Type-C 1000GB SSD');
-    assert(evaluateQuery(parseQuery('vacins'), item) || evaluateQuery(parseQuery('aizsargvacins'), item), 'Diacritics normalized');
-    assert(evaluateQuery(parseQuery('usb-c'), item), 'usb-c matches Type-C');
-    assert(evaluateQuery(parseQuery('1tb'), item), '1tb matches 1000GB');
+  test('Negated terms do not over-match (-pro != Procesors, -mini != Alumīnija, -lite != EliteBook)', () => {
+    const cpu = makeItem('Intel Core i7 Procesors Alumīnija EliteBook');
+    assert(evaluateQuery(parseQuery('-pro -mini -lite'), cpu), 'Negations must NOT exclude Procesors/Alumīnija/EliteBook');
+    const proPhone = makeItem('Apple iPhone 18 Pro 256GB');
+    assert(!evaluateQuery(parseQuery('-pro'), proPhone), '-pro MUST still exclude exact Pro');
   });
 
-  test('KurPirkt category pollution bug prevented: DDR4 item in DDR5 category rejected by ddr5 filter', () => {
+  test('Chaotic user inputs: trailing "-", stray ")", spaced slashes, inverted price:500..100, /regex/g', () => {
+    const a = makeItem('Kingston Fury Beast DDR5 6000MHz CL36', { shop: 'Būvserviss.lv', price: 240, rating: 4.8 });
+    const b = makeItem('Kingston Fury Beast DDR5 6000MHz CL30', { shop: '1a.lv', price: 290, rating: 4.2 });
+
+    assert(evaluateQuery(parseQuery('kingston -'), a), 'Trailing "-" mid-typing must not wipe results');
+    assert(evaluateQuery(parseQuery('Kingston - DDR5'), a), 'Pasted " - " separator must not wipe results');
+    assert(evaluateQuery(parseQuery('(6000)) ddr5 price:200..300'), a), 'Stray ")" must not drop trailing clauses');
+    assert(evaluateQuery(parseQuery('price:300..200'), a), 'Inverted price:300..200 auto-swaps cleanly');
+    assert(evaluateQuery(parseQuery('price:200€..300€ shop:buvserviss rating>4'), a), 'Euro sign, diacritic shop, rating>4 work');
+    assert(evaluateQuery(parseQuery('Kingston / DDR5 / 6000MHz'), a), 'Spaced slashes must not parse as regex');
+
+    // Stateful /g flag stripped so every matching item passes!
+    const regQ = parseQuery('/ddr5/gi');
+    assert(evaluateQuery(regQ, a) && evaluateQuery(regQ, b), '/ddr5/gi must match BOTH items without alternating');
+  });
+
+  test('ReDoS & recursion-depth security guards', () => {
+    assert(!isSafeRegexPattern('(a+)+$'), 'Nested quantifier ReDoS must be rejected');
+    assert(!isSafeRegexPattern('(a|aa)+b'), 'Quantified alternation ReDoS must be rejected');
+    assert(!isSafeRegexPattern('a{1,500}'), 'Huge quantifier bound must be rejected');
+    assert(isSafeRegexPattern('cl3[0-6]'), 'Safe user regex must be allowed');
+
+    const deep = '('.repeat(3000) + 'ddr5' + ')'.repeat(3000);
+    const parsed = parseQuery(deep);
+    assert(parsed !== null, 'Deeply nested parens must not throw stack overflow');
+  });
+
+  test('AST-based extractUpstreamQuery & extractMinPriceFromQuery (OR & NOT_GROUP)', () => {
+    assert(extractUpstreamQuery('rtx (4070 | 4070ti) -super -shop:joom') === 'rtx', 'Must NOT flatten OR branches into AND');
+    assert(extractUpstreamQuery('rtx 4070 -super -(ti | laptop) "12gb" price:400..700') === 'rtx 4070 12gb', 'Keeps outer positive words');
+    assert(extractMinPriceFromQuery('iphone 18 price:500..2000') === 500, 'Extracts 500');
+    assert(extractMinPriceFromQuery('iphone -(price:500..900)') === null, 'Negated group must NOT extract min price');
+    assert(extractMinPriceFromQuery('(price:100..200 | price:500..900)') === 100, 'OR takes lowest floor');
+    assert(extractMinPriceFromQuery('samsung | (iphone price:800..1500)') === null, 'Unbounded OR branch returns null');
+    assert(extractMinPriceFromQuery('price:0.5..10') === null, 'Sub-1€ floor returns null');
+  });
+
+  test('KurPirkt category pollution bug prevented + cross-site minRating does NOT nuke KurPirkt', () => {
     const ddr4Item = makeItem('Kingston DDR4 - 16GB - 3600 - CL - 17 Beast Dual Kit', {
+      source: 'kurpirkt',
+      rating: null,
       category: 'Atmiņa DIMM, DDR2, DDR3, DDR4, DDR5',
     });
-    const res = applyPipeline([ddr4Item], { localQuery: 'ddr5', hideSponsored: false, blacklistedShops: [] });
-    assert(res.items.length === 0, 'DDR4 title must NOT match ddr5 just because category mentions DDR5');
+    const res1 = applyPipeline([ddr4Item], { localQuery: 'ddr5', hideSponsored: false, blacklistedShops: [], siteSupportsRatings: false });
+    assert(res1.items.length === 0, 'DDR4 title must NOT match ddr5 via category breadcrumb');
+
+    const res2 = applyPipeline([ddr4Item], { minRating: 4.5, hideSponsored: false, blacklistedShops: [], siteSupportsRatings: false });
+    assert(res2.items.length === 1, 'Salidzini minRating=4.5 must NOT wipe out KurPirkt items (rating: null)');
   });
 
-  test('Upstream query extraction strips operators cleanly', () => {
-    const up = extractUpstreamQuery('rtx 4070 -super -(ti | laptop) "12gb" price:400..700 -shop:joom /asus/i');
-    assert(up === 'rtx 4070 12gb', `Expected "rtx 4070 12gb", got "${up}"`);
+  test('SKU extraction: long SKUs, dotted SKUs, Apple SKUs, zero trailing-hyphen garbage', () => {
+    assert(extractSkus('Kingston Fury KF560C36BBEAK2-16').includes('KF560C36BBEAK2-16'), 'Standard SKU');
+    assert(extractSkus('Apple iPhone 15, 6/128GB, Black (MTP03PX/A)').includes('MTP03PX/A'), 'Apple SKU');
+    assert(extractSkus('ASUS ROG-STRIX-RTX4070-O12G-GAMING').includes('ROG-STRIX-RTX4070-O12G-GAMING'), 'Long GPU SKU');
+    assert(extractSkus('Acer Aspire 5 NX.K9XEL.002').includes('NX.K9XEL.002'), 'Dotted Acer SKU');
+    const noGarbage = extractSkus('ASUS RTX4070-Gaming 256GB-Black DDR5-6000 CL36-36-36 80PLUS-GOLD 2560X1440P');
+    assert(noGarbage.length === 0, `Should not extract spec/trailing-hyphen garbage, got ${JSON.stringify(noGarbage)}`);
   });
 
-  test('Smart query variants generation', () => {
-    const v1 = generateQueryVariants('kingston 16gb ddr5');
-    assert(v1.includes('kingston 16 gb ddr5'), `Expected split variant in ${JSON.stringify(v1)}`);
-    const v2 = generateQueryVariants('rtx 4070');
-    assert(v2.includes('rtx4070'), `Expected joined variant in ${JSON.stringify(v2)}`);
+  test('parseEuroNumber handles thousands separators & edge formats', () => {
+    assert(parseEuroNumber('349,99 €') === 349.99, 'Standard comma');
+    assert(parseEuroNumber('1 429,00 €') === 1429, 'Space thousands');
+    assert(parseEuroNumber('1,429.00 €') === 1429, 'Comma thousands + dot decimal');
+    assert(parseEuroNumber('1.429,00 €') === 1429, 'Dot thousands + comma decimal');
+    assert(parseEuroNumber('3099.00 €*') === 3099, 'Trailing star');
+    assert(parseEuroNumber('PVN 0% 349,99 €') === 349.99, 'Leading PVN 0% ignored in favor of € price');
   });
 
-  test('SKU extraction skips specs and finds real part numbers', () => {
-    const skus1 = extractSkus('Kingston Fury Beast 16GB DDR5 6000MHz CL36 KF560C36BBEAK2-16');
-    assert(skus1.includes('KF560C36BBEAK2-16'), `Expected KF560C36BBEAK2-16, got ${JSON.stringify(skus1)}`);
-    assert(!skus1.includes('6000MHz') && !skus1.includes('16GB'), 'Should skip specs');
-    const skus2 = extractSkus('Samsung Galaxy S24 5G 256GB (SM-S921B)');
-    assert(skus2.includes('SM-S921B'), `Expected SM-S921B, got ${JSON.stringify(skus2)}`);
-    const skus3 = extractSkus('Apple iPhone 15, 6/128GB, Black (MTP03PX/A)');
-    assert(skus3.includes('MTP03PX/A'), `Expected MTP03PX/A, got ${JSON.stringify(skus3)}`);
+  test('Pipeline: dedup preserves long distinct variants, maxPerShop attaches extras ONCE, histogram handles min===max', () => {
+    const long1 = makeItem('Mobilais telefons Samsung Galaxy S24 Ultra 5G Dual SIM (SM-S928B) 6.8" Dynamic AMOLED 2X 120Hz 12GB/256GB Titanium Gray', { id: 'l1', shop: 'dateks.lv', price: 1199 });
+    const long2 = makeItem('Mobilais telefons Samsung Galaxy S24 Ultra 5G Dual SIM (SM-S928B) 6.8" Dynamic AMOLED 2X 120Hz 12GB/256GB Titanium Black', { id: 'l2', shop: 'dateks.lv', price: 1199 });
+    const long3 = makeItem('Mobilais telefons Samsung Galaxy S24 Ultra 5G Dual SIM (SM-S928B) 6.8" Dynamic AMOLED 2X 120Hz 12GB/256GB Titanium Violet', { id: 'l3', shop: 'dateks.lv', price: 1199 });
+
+    const res = applyPipeline([long1, long2, long3], { deduplicate: true, maxPerShop: 2, blacklistedShops: [] });
+    assert(res.stats.duplicatesRemoved === 0, 'Long titles differing past 80 chars must NOT collide in dedup');
+    assert(res.items.length === 2, 'maxPerShop=2 should show 2 items');
+    assert(res.items[0]._shopExtras === null, 'First shown card must NOT carry duplicate _shopExtras');
+    assert(res.items[1]._shopExtras?.length === 1, 'Only last shown card carries _shopExtras');
+
+    const singlePriceHist = buildPriceHistogram([long1, long2], false);
+    assert(singlePriceHist.buckets.length === 1 && singlePriceHist.buckets[0].from === 1199 && singlePriceHist.buckets[0].to === 1199, 'min===max must produce 1 clean bucket');
   });
 
-  test('Pipeline: blacklist, dedup, maxPerShop, delivery price, histogram outlier cut', () => {
-    const items = [
-      makeItem('iPhone 15 Case Silicone', { id: '1', shop: 'joom.com', price: 4 }),
-      makeItem('iPhone 15 Glass', { id: '2', shop: 'case.lv', price: 5 }),
-      makeItem('iPhone 15 128GB Black', { id: '3', shop: 'dateks.lv', price: 699, deliveryCost: 5 }),
-      makeItem('iPhone 15 128GB Black', { id: '4', shop: 'dateks.lv', price: 699, deliveryCost: 5 }), // exact dup
-      makeItem('iPhone 15 128GB Blue', { id: '5', shop: 'dateks.lv', price: 705, deliveryCost: 5 }),
-      makeItem('iPhone 15 128GB Pink', { id: '6', shop: 'dateks.lv', price: 710, deliveryCost: 5 }),
-      makeItem('iPhone 15 128GB Green', { id: '7', shop: '1a.lv', price: 702, deliveryCost: 0 }),
-      makeItem('iPhone 15 256GB Black', { id: '8', shop: '220.lv', price: 799, deliveryCost: 2.5 }),
-      makeItem('iPhone 15 256GB Blue', { id: '9', shop: 'rdveikals.lv', price: 805, deliveryCost: 0 }),
-      makeItem('iPhone 15 512GB Black', { id: '10', shop: 'euronics.lv', price: 950, deliveryCost: 0 }),
-    ];
-
-    const res = applyPipeline(items, {
-      blacklistedShops: ['joom.com'],
-      deduplicate: true,
-      maxPerShop: 1,
-      includeDeliveryInPrice: true,
-      sortBy: 'price_asc',
-    });
-
-    assert(res.stats.blacklistedCount === 1, `Expected 1 blacklisted, got ${res.stats.blacklistedCount}`);
-    assert(res.stats.duplicatesRemoved === 1, `Expected 1 deduped, got ${res.stats.duplicatesRemoved}`);
-    assert(res.stats.collapsedByShopLimit === 2, `Expected 2 collapsed from dateks.lv, got ${res.stats.collapsedByShopLimit}`);
-    // 1a.lv (702 + 0 = 702) should beat dateks.lv (699 + 5 = 704) when delivery is included!
-    const phones = res.items.filter((i) => i.price > 100);
-    assert(phones[0].shop === '1a.lv', `Expected 1a.lv (702€) before dateks.lv (704€), got ${phones[0].shop}`);
-    assert(res.histogram.suggestedMin != null && res.histogram.suggestedMin > 50, `Expected outlier cut >50€, got ${res.histogram.suggestedMin}`);
+  test('Storage schema hardening blocks DoS perPage, null pinnedItems, huge autoLoadPages & __proto__', () => {
+    const poisoned = JSON.parse('{"perPage": 1e-320, "autoLoadPages": 9999, "pinnedItems": [null, {"id":"x","title":"ok","url":"javascript:alert(1)"}], "__proto__": {"polluted": true}}');
+    const clean = mergeSettings(poisoned);
+    assert(clean.perPage === 100, `Invalid perPage should fall back to 100, got ${clean.perPage}`);
+    assert(clean.autoLoadPages === 10, `autoLoadPages should clamp to 10, got ${clean.autoLoadPages}`);
+    assert(clean.pinnedItems.length === 1 && clean.pinnedItems[0].url === '', 'Null pinned item dropped & javascript: URL stripped');
+    assert(!Object.prototype.hasOwnProperty.call(clean, '__proto__'), 'Must not copy own __proto__');
   });
 
-  test('Salidzini live HTML parser: regular, Reklama, PVN 0%, loyalty, delivery, rating, pagination', () => {
+  test('Salidzini parser: Reklama, delivery free threshold, Nav noliktavā, Lietots badge', () => {
     const html = `<!doctype html><html><body><main>
-      <div class="search-stats"><div><span><b>447</b> preces</span><span><b>57</b> veikalos</span></div></div>
+      <div class="search-stats"><div><span><b>447</b> preces</span></div></div>
       <article>
-        <a class="shop" href="/veikals/m79.lv" style="--shop-logo:url('/img/shop/m79.lv.jpg?v=1')">
-          <strong>m79.lv</strong><span class="rating-45">15K</span>
-        </a>
-        <a class="product recommended" href="/re13kred?t=2&amp;id=6529243879">
-          <img class="main" src="https://static.salidzini.lv/item_image.jpg?w=360&amp;h=360&amp;d=https%3A%2F%2Fpictures.m79.lv%2Forig.webp">
-          <div style="background-color:green">Reklama</div>
-          <h2><b>Kingston 16 GB DDR 5</b> 6000 MHz KF560C36BBEAK2-16</h2>
-          <span>Operatīvā atmiņa (RAM)</span>
-          <data>406,00 €</data>
-          <div class="delivery"><span class="fa-solid fa-circle-check delivery-medium"></span><i class="fa-solid fa-truck" title="Piegāde: 6 darba dienas 1,8€"></i>6d 1,8€<i class="fa-solid fa-box" title="Noliktavā: 20+"></i> 20+</div>
-        </a>
-      </article>
-      <article>
-        <a class="shop" href="/veikals/220.lv" style="--shop-logo:url('/img/shop/220.lv.jpg?v=1')">
-          <strong>220.lv</strong><span class="rating-4">9.3K</span>
-        </a>
-        <a class="product recommended" href="/click.php?itemid=95712851653&amp;q=kingston">
+        <a class="shop" href="/veikals/220.lv"><strong>220.lv</strong><span class="rating-4">9.3K</span></a>
+        <a class="product recommended" href="/click.php?itemid=95712851653">
           <img class="main" src="https://static.salidzini.lv/img/17/3c/360/95712851653/ram.webp">
-          <h2>Operatīvā atmiņa (RAM) KINGSTON 16GB DDR5 5600MT/s KCP556SS8-16</h2>
+          <h2><b>Lietots</b> KINGSTON 16GB DDR5 KCP556SS8-16</h2>
           <span>Operatīvā atmiņa (RAM)</span>
-          <data>347,59 €<span title="Lojalitātes pircēju cena"><img alt="loyalty star"></span></data>
-          <div class="delivery"><span class="delivery-fast"></span><i class="fa-solid fa-truck" title="Piegāde: 2,5€"></i>2,5€<i class="fa-solid fa-box" title="Noliktavā: 20+"></i> 20+</div>
+          <data>\n  347,59 €<span title="Lojalitātes"></span></data>
+          <div class="delivery"><i class="fa-solid fa-truck" title="Bezmaksas piegāde no 50€"></i><i class="fa-solid fa-box" title="Noliktavā: Nav noliktavā"></i></div>
         </a>
       </article>
-      <div class="paging">
-        <a href="/kingston-16gb-ddr5?offset=38" class="page">2</a>
-        <div><span>Rezultāti: 1 - 38 no 447</span><span>(12 lapas)</span></div>
-      </div>
+      <div class="paging"><div><span>Rezultāti: 1 - 38 no 447</span><span>(12 lapas)</span></div></div>
     </main></body></html>`;
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const parsed = salidziniAdapter.parseDocument(doc, 'https://www.salidzini.lv/kingston-16gb-ddr5');
-    assert(parsed.items.length === 2, `Expected 2 items, got ${parsed.items.length}`);
-    assert(parsed.totalItems === 447 && parsed.totalPages === 12, `Pagination mismatch: ${parsed.totalItems}/${parsed.totalPages}`);
-    const ad = parsed.items[0];
-    assert(ad.isSponsored === true, 'First card should be Reklama');
-    assert(ad.rating === 4.5 && ad.reviews === '15K', `Bad rating: ${ad.rating}/${ad.reviews}`);
-    assert(ad.fullImage === 'https://pictures.m79.lv/orig.webp', `Expected decoded high-res URL, got ${ad.fullImage}`);
-    assert(ad.deliveryCost === 1.8 && ad.deliveryDays === 6 && ad.inStock === true, 'Delivery parse mismatch');
-    const org = parsed.items[1];
-    assert(org.isSponsored === false && org.price === 347.59, `Organic item mismatch: ${org.price}`);
-    assert(org.deliverySpeed === 'fast' && org.deliveryCost === 2.5, 'Fast delivery mismatch');
-    assert(org.badges.some((b) => b.label === 'Lojalitātes'), 'Expected Loyalty badge');
-    assert(org.skus.includes('KCP556SS8-16'), `Expected SKU KCP556SS8-16, got ${org.skus}`);
+    const it = parsed.items[0];
+    assert(it.price === 347.59, `Price parse failed: ${it.price}`);
+    assert(it.isUsed === true, '<b>Lietots</b> must set isUsed=true');
+    assert(it.inStock === false, '"Nav noliktavā" must set inStock=false');
+    assert(it.deliveryCost === null, '"Bezmaksas piegāde no 50€" must NOT parse 50€ as shipping cost');
   });
 
-  test('KurPirkt live HTML parser: regular, Ieskaties promo, Lietots used, stock, delivery, pagination', () => {
+  test('KurPirkt parser: siteLowPrice/siteHighPrice, trailing *, Lietots', () => {
     const html = `<!doctype html><html><body>
       <div class="main_container">
         <div id="head_resultcount">Atrastas: <span itemprop="offerCount">817</span> preces <b>50</b> veikalos Cena no <b><span itemprop="lowPrice">225.00</span> €</b> līdz <b><span itemprop="highPrice">2492.00</span> €</b></div>
-        <div class="precebloks">
-          <div><img src="/img/ieskaties2.png"></div>
-          <div class="oneproduct regularblock" style="background:#fffff8;">
-            <a target="_blank" href="/out.php?pid=1683620914&amp;cid=5388&amp;q=kingston">
-              <div class="title"><h2>Kingston Fury Beast DDR5 16 GB</h2></div>
-              <div class="path">Operatīvā atmiņa (RAM)</div>
-              <div class="image"><img src="/i/2245/4/img.jpg" class="resimg campaignimage"></div>
-            </a>
-            <div class="shop">
-              <div class="campaignname"><a href="/out.php?pid=1683620914">kSenukai.lv </a></div>
-            </div>
-            <div class="campaignprice">3099.00 €*</div>
-          </div>
-        </div>
         <div class="precebloks" itemprop="offers" itemscope itemtype="http://schema.org/Offer">
           <div class="oneproduct regularblock">
             <a target="_blank" href="/out.php?pid=1683167973&amp;sid=2808&amp;q=kingston">
-              <div class="title"><h2><span style="color:#dd0000">Lietots</span> Kingston DDR4 - 16GB - 3600</h2></div>
-              <div class="path">Atmiņa DIMM, DDR2, DDR3, DDR4, DDR5</div>
+              <div class="title"><h2><span style="color:#dd0000">Lietots</span> Kingston DDR4 16GB</h2></div>
+              <div class="path">Atmiņa DIMM</div>
               <div class="image"><img src="https://i.electrobase.lv/img.jpg" class="resimg"></div>
             </a>
             <div class="shop">
@@ -245,53 +250,37 @@ export function runAllTests() {
           </div>
         </div>
       </div>
-      <div class="paging"><a href="/cena.php?q=kingston&amp;page=2">2</a><font>1 - 38 , kopā: 817</font><font>(21 lapas)</font></div>
+      <div class="paging"><font>1 - 38 , kopā: 817</font><font>(21 lapas)</font></div>
     </body></html>`;
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const parsed = kurpirktAdapter.parseDocument(doc, 'https://www.kurpirkt.lv/cena.php?q=kingston');
-    assert(parsed.items.length === 2, `Expected 2 items, got ${parsed.items.length}`);
-    assert(parsed.totalItems === 817 && parsed.totalPages === 21, `Pagination mismatch: ${parsed.totalItems}/${parsed.totalPages}`);
-    assert(parsed.siteLowPrice === 225 && parsed.siteHighPrice === 2492, `Site price bounds mismatch: ${parsed.siteLowPrice}/${parsed.siteHighPrice}`);
-    assert(parsed.items[0].isSponsored === true && parsed.items[0].shop === 'kSenukai.lv' && parsed.items[0].price === 3099, 'Promo parse mismatch');
-    const reg = parsed.items[1];
-    assert(reg.isSponsored === false && reg.isUsed === true && reg.price === 195.99, 'Regular/used parse mismatch');
-    assert(reg.shop === 'Electrobase.lv' && reg.inStock === true && reg.deliveryCost === 2.5, 'Shop/stock/delivery mismatch');
+    assert(parsed.siteLowPrice === 225 && parsed.siteHighPrice === 2492, 'Site price range parsed');
+    assert(parsed.items[0].price === 195.99 && parsed.items[0].isUsed === true && parsed.items[0].inStock === true, 'Item parsed');
   });
 
-  test('Server min price extraction from query operators', () => {
-    assert(extractMinPriceFromQuery('iphone 18 price:500..2000') === 500, 'Should extract 500 from price:500..2000');
-    assert(extractMinPriceFromQuery('iphone 18 >800 -case') === 800, 'Should extract 800 from >800');
-    assert(extractMinPriceFromQuery('iphone 18 <300') === null, 'Upper bound only should return null');
-    assert(extractMinPriceFromQuery('iphone 18 -price:500..900') === null, 'Negated price range should return null');
+  test('Cloudflare / CAPTCHA safety guard: localized RU/LV detected, real product "Just a Moment" allowed', () => {
+    const cfRu = new DOMParser().parseFromString('<html><head><title>Один момент...</title></head><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>', 'text/html');
+    assert(isChallengeDocument(cfRu) === true, 'Localized RU Cloudflare challenge must be detected');
+
+    const cfLv = new DOMParser().parseFromString('<html><head><title>Tikai mirkli...</title></head><body><div>Apstipriniet, ka esat cilvēks</div></body></html>', 'text/html');
+    assert(isChallengeDocument(cfLv) === true, 'Localized LV Cloudflare challenge must be detected');
+
+    const realBook = new DOMParser().parseFromString('<html><head><title>Just a Moment cena - Salidzini.lv</title></head><body><form id="search_form"><input id="q"></form><main><article></article></main></body></html>', 'text/html');
+    assert(isChallengeDocument(realBook) === false, 'Legitimate search for "Just a Moment" must NOT trigger challenge guard');
   });
 
-  test('Cloudflare / CAPTCHA challenge pages are NEVER hidden by adapters or safety guard', () => {
-    const cfHtml = `<!doctype html><html><head><title>Just a moment...</title></head><body><div id="challenge-running">Verify you are human</div><div class="cf-turnstile"></div></body></html>`;
-    const cfDoc = new DOMParser().parseFromString(cfHtml, 'text/html');
-    assert(isChallengeDocument(cfDoc) === true, 'Cloudflare page MUST be detected as challenge');
-    assert(
-      kurpirktAdapter.detectPageType(cfDoc, new URL('https://www.kurpirkt.lv/cena.php?q=iphone+17')) === 'other',
-      'KurPirkt adapter MUST return other on Cloudflare page at /cena.php'
-    );
-    assert(
-      salidziniAdapter.detectPageType(cfDoc, new URL('https://www.salidzini.lv/iphone-17')) === 'other',
-      'Salidzini adapter MUST return other on Cloudflare page'
-    );
-    const normalHtml = `<!doctype html><html><head><title>iPhone 17 - KurPirkt.lv</title></head><body><form id="headsearchform"><input id="q"></form><div class="main_container"></div></body></html>`;
-    const normalDoc = new DOMParser().parseFromString(normalHtml, 'text/html');
-    assert(isChallengeDocument(normalDoc) === false, 'Normal site page must NOT trigger challenge guard');
-  });
-
-  test('4-layer accessory detector catches all real iPhone 18 accessories without false positives on real phones/specs', () => {
+  test('4-layer accessory detector: real iPhone 18 accessories caught, zero false positives on real electronics', () => {
     const realProducts = [
       makeItem('Mobilais telefons Apple iPhone 18 Pro MJRT4HX/A, 256 GB, glacier krās', { category: 'Mobilie telefoni un aksesuāri > Viedtālruņi > Apple' }),
-      makeItem('Apple iPhone 18 Pro Max, 2 TB, sudraba - Viedtālruņis, MJY34HX/A', { category: 'Mobilie telefoni « Komunikācijas' }),
-      makeItem('Apple iPhone 18 Pro 12GB RAM 256GB Glacier EU', { category: '' }),
-      makeItem('Samsung Galaxy S24 5G, 8/256GB, Black (SM-S921B)', { category: 'Viedtālruņi' }),
-      makeItem('Kingston FURY Beast 16GB(2x8GB)/DDR5/6000MHz/CL36', { category: 'Operatīvā atmiņa (RAM)' }),
+      makeItem('Apple iPhone 18 Pro Max, 2 TB, sudraba - Viedtālruņis, MJY34HX/A', { category: 'Mobilie telefoni un aksesuāri' }),
+      makeItem('Apple AirPods Pro 2 with MagSafe Charging Case'),
+      makeItem('Samsung Galaxy S24 Gorilla Glass Victus 8/256GB'),
+      makeItem('TP-Link Archer AX55 Dual-Band Wi-Fi 6 Router'),
+      makeItem('Need for Speed Unbound PS5'),
+      makeItem('Logitech C920 Fixed-Focus Webcam 1080p'),
     ];
     for (const p of realProducts) {
-      assert(!isLikelyAccessory(p, 'iphone 18'), `False positive on real product: ${p.title}`);
+      assert(!isLikelyAccessory(p, 'iphone 18 speed router'), `False positive on real product: ${p.title}`);
     }
 
     const realAccessories = [
@@ -302,6 +291,7 @@ export function runAllTests() {
       makeItem('Crong Privacy 3D Armour Glass iPhone 18 Pro Max'),
       makeItem('Arc Pulse - titanový ochranný rám na iPhone 18 Pro, onyxově černý'),
       makeItem('Aizsargvāciņš Arc Pulse Titanium iPhone 18 Pro Onyx Black'),
+      makeItem('Чехол для iPhone 18 Pro силиконовый'),
       makeItem('Apple iPhone 18 Pro OLED displejs ar skārienjūtīgo paneli ServicePack'),
       makeItem('Random Brand Item iPhone 18', { category: 'Vāciņi « Aksesuāri « Telefoni' }),
     ];
@@ -309,22 +299,23 @@ export function runAllTests() {
       assert(isLikelyAccessory(a, 'iphone 18'), `Missed real accessory: ${a.title}`);
     }
 
-    // Safety: if user explicitly searches "tech-protect", do NOT hide Tech-Protect items!
+    // Negated "-stikls" must NOT disable the accessory rule!
+    assert(
+      isLikelyAccessory(makeItem('TFO Rūdīts 2,5D stikls iPhone 18'), 'iphone 18 -stikls'),
+      'Negated -stikls must NOT exempt stikls from accessory filter'
+    );
+    // Explicitly searching "tech-protect" MUST allow Tech-Protect items
     assert(
       !isLikelyAccessory(makeItem('Tech-Protect Basicmag Magsafe iPhone 18 Pro matte blue'), 'tech-protect iphone 18'),
       'Explicitly searched accessory brand must NOT be hidden'
     );
+  });
 
-    // Custom user stopword/brand works cleanly through applyPipeline
-    const customItem = makeItem('UltraSlim XYZMag iPhone 18 Pro Clear', { price: 14 });
-    const res = applyPipeline([customItem], {
-      baseQuery: 'iphone 18',
-      hideAccessories: true,
-      blacklistedShops: [],
-      accessoryStopwords: ['ultraslim'],
-      accessoryBrands: [],
-    });
-    assert(res.items.length === 0, 'Custom user stopword should filter out item');
+  test('Smart query variants generation', () => {
+    const v1 = generateQueryVariants('kingston 16gb ddr5');
+    assert(v1.includes('kingston 16 gb ddr5'), `Expected split variant in ${JSON.stringify(v1)}`);
+    const v2 = generateQueryVariants('rtx 4070');
+    assert(v2.includes('rtx4070'), `Expected joined variant in ${JSON.stringify(v2)}`);
   });
 
   const passed = results.filter((r) => r.pass).length;

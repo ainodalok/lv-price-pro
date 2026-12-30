@@ -1,6 +1,6 @@
-// Default settings, presets, accessory stop-words, and constants
+// Default settings, presets, accessory rules, and unit constants
 
-export const APP_VERSION = '1.0.3';
+export const APP_VERSION = '1.1.0';
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';
 
@@ -38,25 +38,27 @@ export const TRUSTED_LV_SHOPS = [
   'ff.lv',
 ];
 
-// Multilingual accessory / spare-part / insurance stop-words (LV / EN / RU / PL / LT / CZ / DE)
-// Trailing "*" means prefix match on normalized tokens (e.g. "aizsarg*" -> aizsargvāciņš, aizsargstikls, aizsargplēve).
+// High-precision multilingual accessory / spare-part / insurance stop-words (LV / EN / RU / PL / LT / CZ / DE)
+// Trailing "*" means prefix match on normalized tokens.
+// Intentionally avoids overly generic terms (like bare "band", "ekrana", "stand", "dock", "akumulators")
+// that false-match real electronics (Dual-Band routers, laptops, AirPods Charging Case, Gorilla Glass, etc.).
 export const ACCESSORY_STOPWORDS = [
   // Latvian
-  'aizsarg*', 'vacin*', 'macin*', 'stikl*', 'plev*', 'kabel*', 'vads',
-  'ladetaj*', 'adapter*', 'turetaj*', 'siksn*', 'rezerves', 'detala',
-  'akumulators', 'baterija', 'uzlim*', 'futlar*', 'apvalk*', 'stativ*',
-  'apdrosinas*', 'rudits', 'ekrana', 'lecu', 'vaci*',
+  'aizsarg*', 'vacin*', 'macin*', 'aizsargstikl*', 'stiklins', 'stikli', 'plev*',
+  'kabelis', 'kabeli', 'vads', 'ladetaj*', 'turetaj*', 'siksn*', 'rezerves',
+  'detala', 'uzlim*', 'futlar*', 'apvalk*', 'stativ*', 'apdrosinas*',
+  'rudits stikls', 'ekrana aizsargs', 'lecu aizsarg*', 'kameras aizsarg*',
   // English
-  'case', 'cover', 'bumper', 'folio', 'sleeve', 'pouch', 'holster',
-  'tempered', 'screen protector', 'protector', 'film', 'hydrogel', 'cable',
-  'charger', 'adapter', 'dock', 'stand', 'holder', 'mount', 'strap', 'band',
-  'replacement', 'spare part', 'servicepack', 'sticker', 'skin', 'silicone',
-  'protective', 'glass', 'lanyard', 'wristband', '9h', '2.5d', '3d glass',
+  'phone case', 'protective case', 'silicone case', 'leather case', 'magsafe case',
+  'bumper', 'folio', 'sleeve', 'pouch', 'holster',
+  'tempered glass', 'screen protector', 'lens protector', 'camera protector',
+  'hydrogel', 'cable', 'charger', 'car holder', 'phone holder', 'wall mount',
+  'watch strap', 'wristband', 'lanyard', 'replacement', 'spare part', 'servicepack',
+  'sticker', 'skin', '9h', '2.5d', '3d glass', 'armour glass', 'armor glass',
   // Russian
-  'чехол', 'стекло', 'пленк*', 'кабель', 'зарядк*', 'зарядное',
-  'ремеш*', 'держател*', 'накладк*', 'бампер', 'запчаст*', 'наклейк*',
-  'гидрогел*', 'бронестекл*',
-  // Polish / Lithuanian / Czech / German (common in LV wholesale feeds)
+  'чехол', 'стекло', 'бронестекл*', 'пленк*', 'кабель', 'зарядк*', 'зарядное',
+  'ремеш*', 'держател*', 'накладк*', 'бампер', 'запчаст*', 'наклейк*', 'гидрогел*',
+  // Polish / Lithuanian / Czech / German (very common in LV wholesale feeds)
   'etui', 'szklo', 'obudowa', 'folia', 'dekl*', 'stikliuk*',
   'pouzdro', 'ochrann*', 'kryt', 'hulle', 'handyhulle', 'panzerglas', 'schutzfolie',
 ];
@@ -67,7 +69,7 @@ export const ACCESSORY_BRANDS = [
   '3mk', 'esr', 'otterbox', 'uag', 'urban armor gear', 'pitaka', 'dux ducis',
   'wozinsky', 'forcell', 'tfo', 'bizon', 'arc pulse', 'torras', 'supcase',
   'mous', 'burga', 'casetify', 'rhinoshield', 'dbrand', 'moft', 'kwmobile',
-  'elago', 'catalyst', 'speck', 'benks', 'imoshion', 'roar', 'fixed',
+  'elago', 'catalyst', 'speck', 'benks', 'imoshion', 'roar',
 ];
 
 // Category leaf keywords that identify accessory / spare-part categories
@@ -77,34 +79,39 @@ export const ACCESSORY_CATEGORY_LEAVES = [
   'cases', 'covers', 'protectors', 'cables', 'chargers', 'accessories',
 ];
 
+export const VALID_PER_PAGE = [0, 30, 50, 100, 200];
+export const VALID_VIEW_MODES = ['table', 'list', 'grid'];
+export const VALID_SORT_MODES = ['price_asc', 'price_desc', 'relevance', 'rating_desc', 'shop_asc'];
+export const VALID_THEMES = ['dark', 'light'];
+
 export const DEFAULT_SETTINGS = {
   enabled: true,
-  theme: 'dark', // 'dark' | 'light'
-  viewMode: 'table', // 'table' | 'list' | 'grid'
-  perPage: 100, // 30 | 50 | 100 | 200 | 0 (All)
-  autoLoadPages: 4, // how many upstream pages to preload automatically (1..10)
+  theme: 'dark',
+  viewMode: 'table',
+  perPage: 100,
+  autoLoadPages: 4,
   hideSponsored: true,
   hideAccessories: false,
   hideUsed: false,
   deduplicate: true,
-  maxPerShop: 0, // 0 = unlimited, 1, 2, 3
+  maxPerShop: 0,
   includeDeliveryInPrice: false,
   hoverZoom: true,
   onlyTrustedShops: false,
   onlyInStock: false,
-  minRating: 0, // 0..5
-  sortBy: 'price_asc', // 'price_asc' | 'price_desc' | 'relevance' | 'rating_desc' | 'shop_asc'
+  minRating: 0,
+  sortBy: 'price_asc',
   blacklistedShops: ['joom.com', 'anete.lv'],
-  whitelistedShops: [], // empty = disabled unless onlyTrustedShops or custom whitelist active
   trustedShops: [...TRUSTED_LV_SHOPS],
   accessoryStopwords: [...ACCESSORY_STOPWORDS],
   accessoryBrands: [...ACCESSORY_BRANDS],
   accessoryCheckPrepositions: true,
   accessoryCheckCategory: true,
-  pinnedItems: [], // compare / saved items
+  pinnedItems: [],
   savedSearches: [],
 };
 
+// All recognized physical/computing units (used when attached to a number like "12v", "500w", "2m", "16gb")
 export const KNOWN_UNITS = new Set([
   'gb', 'tb', 'mb', 'kb',
   'mhz', 'ghz', 'hz', 'mts',
@@ -114,7 +121,19 @@ export const KNOWN_UNITS = new Set([
   'db', 'lm', 'k', 'mp', 'fps', 'rpm', 'nm', 'bar', 'psi', 'btu', 'va',
 ]);
 
-// Cyrillic -> canonical Latin unit mappings
+// Units safe to collapse across a SPACE in user queries ("8 gb" -> "8gb", "500 w" -> "500w").
+// Excludes single-letter ambiguous words like "a", "v", "m", "g", "l", "k" (and Cyrillic "в", "а", "м", "г", "л")
+// so phrases like "iphone 15 в риге" or "iphone 15 a grade" or "2024 г" are NEVER corrupted into "15v"/"15a"/"2024g".
+export const SPACE_COLLAPSE_UNITS = new Set([
+  'gb', 'tb', 'mb', 'kb',
+  'mhz', 'ghz', 'hz', 'mts',
+  'kw', 'mw', 'mah', 'ah', 'wh',
+  'mm', 'cm', 'km', 'inch',
+  'kg', 'mg', 'ml',
+  'db', 'lm', 'mp', 'fps', 'rpm', 'nm', 'bar', 'psi', 'btu', 'va',
+]);
+
+// Cyrillic -> canonical Latin unit mappings (when attached to number or explicit multi-letter unit)
 export const CYRILLIC_UNIT_MAP = {
   'гб': 'gb',
   'тб': 'tb',
@@ -143,4 +162,15 @@ export const CYRILLIC_UNIT_MAP = {
   'дюйм': 'inch',
   'дюйма': 'inch',
   'дюймов': 'inch',
+  'colla': 'inch',
+  'collas': 'inch',
+  'collu': 'inch',
+  'inches': 'inch',
 };
+
+// Multi-letter Cyrillic units safe to collapse across a space ("8 гб" -> "8gb", "500 вт" -> "500w")
+export const SPACE_COLLAPSE_CYRILLIC_RAW = new Set([
+  'гб', 'тб', 'мб', 'кб', 'мгц', 'ггц', 'гц', 'вт', 'квт', 'мач', 'ач',
+  'мм', 'см', 'кг', 'гр', 'мл', 'дб', 'лм', 'мп',
+  'дюйм', 'дюйма', 'дюймов', 'colla', 'collas', 'collu', 'inches',
+]);

@@ -1,25 +1,102 @@
-// Cross-platform persistent storage:
-// - Chrome/Firefox extension: chrome.storage.local / browser.storage.local (shared across salidzini.lv & kurpirkt.lv)
-// - Userscript (Tampermonkey/Violentmonkey/Safari Userscripts): GM.getValue / GM_getValue
+// Hardened cross-platform persistent storage:
+// - Userscript (Tampermonkey/Violentmonkey/Safari Userscripts): GM.getValue / GM_getValue (checked FIRST to prevent host-page spoofing)
+// - Firefox/Chrome extension: browser.storage.local / chrome.storage.local (shared across salidzini.lv & kurpirkt.lv)
 // - Fallback: localStorage
+// Features: strict schema allowlist, prototype-pollution immunity, serialized writes, cross-tab sync via storage.onChanged.
 
-import { DEFAULT_SETTINGS, STORAGE_KEY } from './constants.js';
+import {
+  DEFAULT_SETTINGS,
+  STORAGE_KEY,
+  VALID_PER_PAGE,
+  VALID_SORT_MODES,
+  VALID_THEMES,
+  VALID_VIEW_MODES,
+} from './constants.js';
+
+function safeJsonParse(raw) {
+  if (raw == null) return undefined;
+  if (typeof raw !== 'string') return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function getGMStorage() {
+  try {
+    if (typeof GM !== 'undefined' && typeof GM.getValue === 'function' && typeof GM.setValue === 'function') {
+      return {
+        kind: 'gm',
+        async get(key) {
+          try {
+            const raw = await GM.getValue(key, null);
+            return safeJsonParse(raw);
+          } catch {
+            return undefined;
+          }
+        },
+        async set(key, value) {
+          try {
+            await GM.setValue(key, JSON.stringify(value));
+          } catch {
+            // ignore
+          }
+        },
+      };
+    }
+    if (typeof GM_getValue === 'function' && typeof GM_setValue === 'function') {
+      return {
+        kind: 'gm',
+        async get(key) {
+          try {
+            // Await in case iOS Safari Userscripts or similar manager returns a Promise
+            const raw = await Promise.resolve(GM_getValue(key, null));
+            return safeJsonParse(raw);
+          } catch {
+            return undefined;
+          }
+        },
+        async set(key, value) {
+          try {
+            await Promise.resolve(GM_setValue(key, JSON.stringify(value)));
+          } catch {
+            // ignore
+          }
+        },
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
 
 function getBrowserStorage() {
   try {
     if (typeof browser !== 'undefined' && browser?.storage?.local) {
       return {
+        kind: 'browser',
         async get(key) {
-          const res = await browser.storage.local.get(key);
-          return res ? res[key] : undefined;
+          try {
+            const res = await browser.storage.local.get(key);
+            return res ? res[key] : undefined;
+          } catch {
+            return undefined;
+          }
         },
         async set(key, value) {
-          await browser.storage.local.set({ [key]: value });
+          try {
+            await browser.storage.local.set({ [key]: value });
+          } catch {
+            // ignore
+          }
         },
       };
     }
     if (typeof chrome !== 'undefined' && chrome?.storage?.local) {
       return {
+        kind: 'chrome',
         get(key) {
           return new Promise((resolve) => {
             try {
@@ -49,44 +126,12 @@ function getBrowserStorage() {
   return null;
 }
 
-function getGMStorage() {
-  try {
-    if (typeof GM !== 'undefined' && typeof GM.getValue === 'function' && typeof GM.setValue === 'function') {
-      return {
-        async get(key) {
-          const raw = await GM.getValue(key, null);
-          if (raw == null) return undefined;
-          return typeof raw === 'string' ? JSON.parse(raw) : raw;
-        },
-        async set(key, value) {
-          await GM.setValue(key, JSON.stringify(value));
-        },
-      };
-    }
-    if (typeof GM_getValue === 'function' && typeof GM_setValue === 'function') {
-      return {
-        async get(key) {
-          const raw = GM_getValue(key, null);
-          if (raw == null) return undefined;
-          return typeof raw === 'string' ? JSON.parse(raw) : raw;
-        },
-        async set(key, value) {
-          GM_setValue(key, JSON.stringify(value));
-        },
-      };
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
 function getLocalStorageAdapter() {
   return {
+    kind: 'local',
     async get(key) {
       try {
-        const raw = window.localStorage.getItem(key);
-        return raw ? JSON.parse(raw) : undefined;
+        return safeJsonParse(window.localStorage.getItem(key));
       } catch {
         return undefined;
       }
@@ -102,54 +147,137 @@ function getLocalStorageAdapter() {
 }
 
 function resolveBackend() {
-  return getBrowserStorage() || getGMStorage() || getLocalStorageAdapter();
+  // Check GM first so a malicious/noisy page script cannot spoof window.browser/window.chrome in userscript mode
+  return getGMStorage() || getBrowserStorage() || getLocalStorageAdapter();
 }
 
-export function mergeSettings(loaded) {
-  if (!loaded || typeof loaded !== 'object') {
-    return {
-      ...DEFAULT_SETTINGS,
-      blacklistedShops: [...DEFAULT_SETTINGS.blacklistedShops],
-      trustedShops: [...DEFAULT_SETTINGS.trustedShops],
-      accessoryStopwords: [...DEFAULT_SETTINGS.accessoryStopwords],
-      accessoryBrands: [...DEFAULT_SETTINGS.accessoryBrands],
-      pinnedItems: [],
-      savedSearches: [],
-    };
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function cleanStringList(arr, fallback, maxLen = 200, maxItemLen = 80) {
+  if (!Array.isArray(arr)) return [...fallback];
+  const out = [];
+  const seen = new Set();
+  for (const raw of arr) {
+    if (typeof raw !== 'string') continue;
+    const s = raw.toLowerCase().trim().slice(0, maxItemLen);
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= maxLen) break;
   }
-  const cleanList = (arr, fallback) =>
-    Array.isArray(arr)
-      ? [...new Set(arr.map((s) => String(s).toLowerCase().trim()).filter(Boolean))]
-      : [...fallback];
+  return out;
+}
+
+function sanitizeHttpUrl(url, allowRelative = false) {
+  if (typeof url !== 'string') return '';
+  const s = url.trim().slice(0, 1024);
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (allowRelative && s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) return s;
+  return '';
+}
+
+function sanitizePinnedItems(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of arr) {
+    if (!isPlainObject(raw)) continue;
+    const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 120) : '';
+    const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 300) : '';
+    if (!id || !title || seen.has(id)) continue;
+    seen.add(id);
+    const price = Number(raw.price);
+    const deliv = raw.deliveryCost == null ? null : Number(raw.deliveryCost);
+    out.push({
+      id,
+      source: raw.source === 'kurpirkt' ? 'kurpirkt' : 'salidzini',
+      title,
+      shop: typeof raw.shop === 'string' ? raw.shop.trim().slice(0, 100) : '',
+      price: Number.isFinite(price) && price >= 0 ? price : null,
+      deliveryCost: deliv != null && Number.isFinite(deliv) && deliv >= 0 ? deliv : null,
+      url: sanitizeHttpUrl(raw.url, true),
+      image: sanitizeHttpUrl(raw.image, true),
+      savedAt: Number.isFinite(Number(raw.savedAt)) ? Number(raw.savedAt) : Date.now(),
+    });
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+function sanitizeSavedSearches(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of arr) {
+    if (typeof raw !== 'string') continue;
+    const q = raw.trim().slice(0, 200);
+    if (!q || seen.has(q)) continue;
+    seen.add(q);
+    out.push(q);
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+function boolOr(val, fallback) {
+  return typeof val === 'boolean' ? val : fallback;
+}
+
+/**
+ * Strict allowlist schema merger — prevents prototype pollution, DoS via invalid perPage/autoLoadPages,
+ * and crashes from malformed pinnedItems/savedSearches.
+ */
+export function mergeSettings(loaded) {
+  const src = isPlainObject(loaded) ? loaded : {};
+  const perPageNum = Number(src.perPage);
+  const autoLoadNum = Number(src.autoLoadPages);
+  const maxPerShopNum = Number(src.maxPerShop);
+  const minRatingNum = Number(src.minRating);
+
   return {
-    ...DEFAULT_SETTINGS,
-    ...loaded,
-    blacklistedShops: cleanList(loaded.blacklistedShops, DEFAULT_SETTINGS.blacklistedShops),
-    whitelistedShops: cleanList(loaded.whitelistedShops, []),
+    enabled: boolOr(src.enabled, DEFAULT_SETTINGS.enabled),
+    theme: VALID_THEMES.includes(src.theme) ? src.theme : DEFAULT_SETTINGS.theme,
+    viewMode: VALID_VIEW_MODES.includes(src.viewMode) ? src.viewMode : DEFAULT_SETTINGS.viewMode,
+    perPage: VALID_PER_PAGE.includes(perPageNum) ? perPageNum : DEFAULT_SETTINGS.perPage,
+    autoLoadPages:
+      Number.isFinite(autoLoadNum) && autoLoadNum >= 1
+        ? Math.min(10, Math.max(1, Math.floor(autoLoadNum)))
+        : DEFAULT_SETTINGS.autoLoadPages,
+    hideSponsored: boolOr(src.hideSponsored, DEFAULT_SETTINGS.hideSponsored),
+    hideAccessories: boolOr(src.hideAccessories, DEFAULT_SETTINGS.hideAccessories),
+    hideUsed: boolOr(src.hideUsed, DEFAULT_SETTINGS.hideUsed),
+    deduplicate: boolOr(src.deduplicate, DEFAULT_SETTINGS.deduplicate),
+    maxPerShop:
+      Number.isFinite(maxPerShopNum) && maxPerShopNum >= 0 && maxPerShopNum <= 3
+        ? Math.floor(maxPerShopNum)
+        : DEFAULT_SETTINGS.maxPerShop,
+    includeDeliveryInPrice: boolOr(src.includeDeliveryInPrice, DEFAULT_SETTINGS.includeDeliveryInPrice),
+    hoverZoom: boolOr(src.hoverZoom, DEFAULT_SETTINGS.hoverZoom),
+    onlyTrustedShops: boolOr(src.onlyTrustedShops, DEFAULT_SETTINGS.onlyTrustedShops),
+    onlyInStock: boolOr(src.onlyInStock, DEFAULT_SETTINGS.onlyInStock),
+    minRating:
+      Number.isFinite(minRatingNum) && minRatingNum >= 0 && minRatingNum <= 5
+        ? Math.round(minRatingNum * 10) / 10
+        : DEFAULT_SETTINGS.minRating,
+    sortBy: VALID_SORT_MODES.includes(src.sortBy) ? src.sortBy : DEFAULT_SETTINGS.sortBy,
+    blacklistedShops: cleanStringList(src.blacklistedShops, DEFAULT_SETTINGS.blacklistedShops, 300, 100),
     trustedShops:
-      Array.isArray(loaded.trustedShops) && loaded.trustedShops.length > 0
-        ? cleanList(loaded.trustedShops, DEFAULT_SETTINGS.trustedShops)
+      Array.isArray(src.trustedShops) && src.trustedShops.length > 0
+        ? cleanStringList(src.trustedShops, DEFAULT_SETTINGS.trustedShops, 200, 100)
         : [...DEFAULT_SETTINGS.trustedShops],
-    accessoryStopwords:
-      Array.isArray(loaded.accessoryStopwords)
-        ? cleanList(loaded.accessoryStopwords, DEFAULT_SETTINGS.accessoryStopwords)
-        : [...DEFAULT_SETTINGS.accessoryStopwords],
-    accessoryBrands:
-      Array.isArray(loaded.accessoryBrands)
-        ? cleanList(loaded.accessoryBrands, DEFAULT_SETTINGS.accessoryBrands)
-        : [...DEFAULT_SETTINGS.accessoryBrands],
-    accessoryCheckPrepositions:
-      typeof loaded.accessoryCheckPrepositions === 'boolean'
-        ? loaded.accessoryCheckPrepositions
-        : DEFAULT_SETTINGS.accessoryCheckPrepositions,
-    accessoryCheckCategory:
-      typeof loaded.accessoryCheckCategory === 'boolean'
-        ? loaded.accessoryCheckCategory
-        : DEFAULT_SETTINGS.accessoryCheckCategory,
-    pinnedItems: Array.isArray(loaded.pinnedItems) ? loaded.pinnedItems.slice(0, 50) : [],
-    savedSearches: Array.isArray(loaded.savedSearches) ? loaded.savedSearches.slice(0, 30) : [],
+    accessoryStopwords: cleanStringList(src.accessoryStopwords, DEFAULT_SETTINGS.accessoryStopwords, 300, 80),
+    accessoryBrands: cleanStringList(src.accessoryBrands, DEFAULT_SETTINGS.accessoryBrands, 200, 80),
+    accessoryCheckPrepositions: boolOr(src.accessoryCheckPrepositions, DEFAULT_SETTINGS.accessoryCheckPrepositions),
+    accessoryCheckCategory: boolOr(src.accessoryCheckCategory, DEFAULT_SETTINGS.accessoryCheckCategory),
+    pinnedItems: sanitizePinnedItems(src.pinnedItems),
+    savedSearches: sanitizeSavedSearches(src.savedSearches),
   };
 }
+
+let writeQueue = Promise.resolve();
 
 export async function loadSettings() {
   const backend = resolveBackend();
@@ -157,11 +285,55 @@ export async function loadSettings() {
   return mergeSettings(data);
 }
 
-export async function saveSettings(settings) {
-  const backend = resolveBackend();
+/**
+ * Serialized save: prevents rapid clicks from clobbering newer updates.
+ */
+export function saveSettings(settings) {
   const clean = mergeSettings(settings);
-  await backend.set(STORAGE_KEY, clean);
-  return clean;
+  const backend = resolveBackend();
+  const task = writeQueue.then(() => backend.set(STORAGE_KEY, clean)).then(() => clean);
+  writeQueue = task.catch(() => {});
+  return task;
+}
+
+/**
+ * Subscribe to cross-tab / popup settings changes (works in Chrome, Firefox, and localStorage tabs).
+ */
+export function onSettingsChanged(callback) {
+  const unsubs = [];
+  try {
+    const extApi = typeof browser !== 'undefined' && browser?.storage?.onChanged
+      ? browser
+      : typeof chrome !== 'undefined' && chrome?.storage?.onChanged
+        ? chrome
+        : null;
+    if (extApi) {
+      const handler = (changes, area) => {
+        if (area === 'local' && changes[STORAGE_KEY]?.newValue) {
+          callback(mergeSettings(changes[STORAGE_KEY].newValue));
+        }
+      };
+      extApi.storage.onChanged.addListener(handler);
+      unsubs.push(() => extApi.storage.onChanged.removeListener(handler));
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const storageHandler = (e) => {
+      if (e.key === STORAGE_KEY && e.newValue) {
+        const parsed = safeJsonParse(e.newValue);
+        if (parsed) callback(mergeSettings(parsed));
+      }
+    };
+    window.addEventListener('storage', storageHandler);
+    unsubs.push(() => window.removeEventListener('storage', storageHandler));
+  } catch {
+    // ignore
+  }
+
+  return () => unsubs.forEach((fn) => fn());
 }
 
 export function exportSettingsJson(settings) {
@@ -175,11 +347,14 @@ export function exportSettingsJson(settings) {
 }
 
 export function parseImportedSettingsJson(jsonText) {
+  if (typeof jsonText !== 'string' || jsonText.length > 512 * 1024) {
+    throw new Error('Файл настроек слишком большой или повреждён');
+  }
   const parsed = JSON.parse(jsonText);
-  if (parsed && parsed._format === 'lv-price-pro-settings' && parsed.settings) {
+  if (isPlainObject(parsed) && parsed._format === 'lv-price-pro-settings' && isPlainObject(parsed.settings)) {
     return mergeSettings(parsed.settings);
   }
-  if (parsed && typeof parsed === 'object' && ('blacklistedShops' in parsed || 'viewMode' in parsed)) {
+  if (isPlainObject(parsed) && ('blacklistedShops' in parsed || 'viewMode' in parsed || 'accessoryStopwords' in parsed)) {
     return mergeSettings(parsed);
   }
   throw new Error('Неверный формат файла настроек');

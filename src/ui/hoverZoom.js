@@ -1,5 +1,5 @@
-// Desktop hover-zoom preview (smart viewport clamping, zero flicker) + Mobile/Click Lightbox
-// Pure DOM APIs (zero innerHTML)
+// Desktop hover-zoom preview (smart viewport clamping, zero detached-node leaks, hybrid-touchscreen safe)
+// + Mobile/Click Lightbox. Pure DOM APIs (zero innerHTML).
 
 import { h, safeUrl } from './dom.js';
 
@@ -19,7 +19,14 @@ export class HoverZoomController {
     this.lbLink = null;
     this.activeTarget = null;
     this.hideTimer = null;
-    this.isTouch = false;
+
+    this._onWindowScroll = () => this.hidePopover();
+    this._onWindowKeydown = (e) => {
+      if (e.key === 'Escape') {
+        this.hidePopover();
+        this.closeLightbox();
+      }
+    };
 
     this.initElements();
     this.bindEvents();
@@ -46,7 +53,7 @@ export class HoverZoomController {
       {
         className: 'lvpp-btn lvpp-btn-primary lvpp-lightbox-link',
         target: '_blank',
-        rel: 'nofollow noopener',
+        rel: 'nofollow noopener noreferrer',
       },
       'Открыть в магазине ↗'
     );
@@ -78,17 +85,9 @@ export class HoverZoomController {
   }
 
   bindEvents() {
-    this.root.addEventListener(
-      'touchstart',
-      () => {
-        this.isTouch = true;
-        this.hidePopover();
-      },
-      { passive: true }
-    );
-
+    // Rely strictly on e.pointerType === 'mouse' so hybrid touchscreens never permanently break hover-zoom
     this.root.addEventListener('pointerover', (e) => {
-      if (this.isTouch || e.pointerType === 'touch' || !this.getEnabled()) return;
+      if (e.pointerType !== 'mouse' || !this.getEnabled()) return;
       const thumb = e.target?.closest?.('[data-zoom-src]');
       if (!thumb) return;
       const src = thumb.getAttribute('data-zoom-src');
@@ -99,7 +98,12 @@ export class HoverZoomController {
     });
 
     this.root.addEventListener('pointermove', (e) => {
-      if (!this.activeTarget || this.isTouch || e.pointerType === 'touch') return;
+      if (!this.activeTarget || e.pointerType !== 'mouse') return;
+      // Guard against detached node if background page load re-rendered the list mid-hover
+      if (!this.activeTarget.isConnected) {
+        this.hidePopover();
+        return;
+      }
       this.positionPopover(e.clientX, e.clientY);
     });
 
@@ -129,19 +133,23 @@ export class HoverZoomController {
       });
     });
 
-    window.addEventListener('scroll', () => this.hidePopover(), { passive: true });
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        this.hidePopover();
-        this.closeLightbox();
-      }
-    });
+    window.addEventListener('scroll', this._onWindowScroll, { passive: true });
+    window.addEventListener('keydown', this._onWindowKeydown);
+  }
+
+  destroy() {
+    clearTimeout(this.hideTimer);
+    this.hidePopover();
+    this.closeLightbox();
+    window.removeEventListener('scroll', this._onWindowScroll);
+    window.removeEventListener('keydown', this._onWindowKeydown);
   }
 
   showPopover(thumb, cx, cy) {
     const src = safeUrl(thumb.getAttribute('data-zoom-src'), true);
     if (!src) return;
-    if (this.popImg.src !== src) {
+    if (this.popImg.getAttribute('src') !== src) {
+      this.popImg.removeAttribute('src');
       this.popImg.setAttribute('src', src);
     }
     this.popCaption.textContent = thumb.getAttribute('data-zoom-title') || '';
@@ -177,6 +185,7 @@ export class HoverZoomController {
   }
 
   hidePopover() {
+    clearTimeout(this.hideTimer);
     this.activeTarget = null;
     this.popover?.classList.remove('is-visible');
   }
@@ -184,7 +193,10 @@ export class HoverZoomController {
   openLightbox({ src, title, price, shop, url }) {
     const cleanSrc = safeUrl(src, true);
     if (!cleanSrc) return;
-    this.lbImg.setAttribute('src', cleanSrc);
+    if (this.lbImg.getAttribute('src') !== cleanSrc) {
+      this.lbImg.removeAttribute('src');
+      this.lbImg.setAttribute('src', cleanSrc);
+    }
     this.lbTitle.textContent = title;
     this.lbShop.textContent = shop;
     this.lbPrice.textContent = price;

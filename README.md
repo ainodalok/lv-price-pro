@@ -1,110 +1,112 @@
-# LV Price Pro — Modern UI & Smart Search for Salidzini.lv & KurPirkt.lv
+# LV Price Pro — Нормальный интерфейс и умный поиск для Salidzini.lv и KurPirkt.lv
 
-Open-source browser extension and userscript that replaces the legacy Web 1.0 interface of Latvia's two main price aggregators (**salidzini.lv** and **kurpirkt.lv**) right in place — with an instant **«Оригинал»** toggle whenever you want the native page back.
+Расширение для браузера и userscript, которые полностью перерисовывают **salidzini.lv** и **kurpirkt.lv** прямо поверх сайта — с мгновенным переключателем **«Оригинал»**, если понадобится родная страница.
 
-Built with zero runtime dependencies and zero `innerHTML` usage (100% safe DOM APIs, Shadow DOM isolation, zero CSS leaks). Works on desktop and mobile browsers from a single codebase.
+Без сторонних библиотек, без `innerHTML` (чистые безопасные DOM API, изоляция в Shadow DOM, прошло проверку и подпись Mozilla AMO). Одна кодовая база для ПК и телефонов.
 
-![LV Price Pro UI preview](docs/images/preview.png)
-
----
-
-## Install
-
-### Option 1: Firefox (Desktop & Android) — Mozilla-signed `.xpi`
-No developer mode or Tampermonkey required. Download the Mozilla-signed `.xpi` build from [GitHub Releases](https://github.com/ainodalok/lv-price-pro/releases):
-
-- **Desktop Firefox:** Click `lv-price-pro-1.0.1-firefox-signed.xpi` on the release page (or save it and open `about:addons` → ⚙ → *Install Add-on From File...*).
-- **Firefox for Android:** Download `lv-price-pro-1.0.1-firefox-signed.xpi` → *Settings → About Firefox* → tap the Firefox logo 5 times to unlock the Debug menu → *Settings → Install extension from file* → pick the `.xpi`.
-
-### Option 2: Chrome / Edge / Brave / Vivaldi & Android Chromium browsers
-1. Download `lv-price-pro-1.0.1-chromium.zip` from [GitHub Releases](https://github.com/ainodalok/lv-price-pro/releases).
-2. **Desktop (Chrome / Edge / Brave / Vivaldi):** Unzip the archive → open `chrome://extensions` (or `edge://extensions`) → enable **Developer mode** → click **Load unpacked** → select the extracted folder.
-3. **Android (Kiwi / Lemur / Edge Canary):** Open *Extensions* → enable *Developer mode* → *+ (from .zip/.crx)* → select `lv-price-pro-1.0.1-chromium.zip`.
-
-### Option 3: iPhone / iPad (Safari) & Tampermonkey / Violentmonkey
-1. Download `lv-price-pro-1.0.1.user.js` from [GitHub Releases](https://github.com/ainodalok/lv-price-pro/releases).
-2. **iOS / iPadOS Safari:** Install the free **Userscripts** app from the App Store, enable it in *Settings → Safari → Extensions*, and drop `lv-price-pro-1.0.1.user.js` into its scripts folder.
-3. **Any desktop/mobile browser with Tampermonkey or Violentmonkey:** Import `lv-price-pro-1.0.1.user.js`.
+![Превью интерфейса LV Price Pro](docs/images/preview.png)
 
 ---
 
-## Features
+## Установка
 
-- **In-place Shadow DOM redesign + instant toggle:** Replaces search results and homepage cleanly on `salidzini.lv` and `kurpirkt.lv` without touching shop review or info pages (`/veikals/...`, contacts, etc.). Toggle **Оригинал** anytime.
-- **Permanent shop blacklist & spam radar («Кто в выдаче»):** Default blacklist starts with `joom.com` and `anete.lv`. The sidebar shows every shop ranked by listing count (`joom.com · 47`) with 1-click **only this shop**, **hide for session**, and **permanent blacklist** (shared across both `salidzini.lv` and `kurpirkt.lv`, with undo toast and JSON export/import to sync PC and phone).
-- **3 view modes + custom page size:** Switch between **Table** (ultra-compact), **List**, and **Grid**, set results per page (`30 / 50 / 100 / 200 / All`), and automatically preload 1–10 upstream pages in the background (instead of 38 items per page) plus on-demand `+ ещё 4 стр.`.
-- **Hover-zoom & mobile lightbox:** Hover any small thumbnail on desktop for a smart viewport-clamped full-size preview; tap/click on mobile or desktop for a clean lightbox with title, price, and direct shop link.
-- **Punctuation-aware & unit-aware search:**
-  - Splits messy wholesaler feed titles cleanly (`16GB(2x8GB)/DDR5/6000MHz/CL36`, `8/256GB`, `ROG-STRIX-RTX4070-O12G`) while preserving decimals (`3.5mm`, `2.5"`, `15.6"`).
-  - Normalizes `8 гб` ↔ `8gb` ↔ `8 GB` ↔ `8/256GB`, `1tb` ↔ `1000gb`, `usb-c` ↔ `type-c`, Latvian diacritics (`ā/ē/ī/š/č/ž`), and prevents false positives (`8 gb` will not match an `8-core 512GB` laptop).
-  - Fixes KurPirkt's category-breadcrumb search pollution (e.g., DDR4 sticks no longer match `ddr5` just because the category says `DDR2, DDR3, DDR4, DDR5`).
-  - **«Добор вариантов»** button fetches joined/split upstream spelling variants (`rtx 4070` + `rtx4070`, `16gb` + `16 gb`) and merges them.
-- **Google-style search operators** (in both the main search bar and the 0 ms instant local filter):
+### 1. Firefox (ПК и Android) — подписанный Mozilla `.xpi`
+Никакого режима разработчика и сторонних расширений вроде Tampermonkey не нужно.
 
-| Operator | Example | What it does |
+- **Скачать подписанный `.xpi`:** [lv-price-pro-1.0.1-firefox-signed.xpi](https://github.com/ainodalok/lv-price-pro/releases/download/v1.0.1/lv-price-pro-1.0.1-firefox-signed.xpi)
+- **Страница релизов и контрольные суммы SHA-256:** [GitHub Releases](https://github.com/ainodalok/lv-price-pro/releases)
+
+**На ПК (Firefox):** просто кликни по ссылке выше — браузер сам предложит установить расширение (или сохрани файл и открой `about:addons` → ⚙ → *Установить дополнение из файла…*).
+
+**На Android (Firefox):** скачай `.xpi` → *Настройки → О Firefox* → тапни 5 раз по логотипу Firefox (откроет скрытое меню) → *Настройки → Установить дополнение из файла* → выбери `.xpi`.
+
+### 2. Chrome / Edge / Brave / Vivaldi и браузеры на Android
+1. Скачай [lv-price-pro-1.0.1-chromium.zip](https://github.com/ainodalok/lv-price-pro/releases/download/v1.0.1/lv-price-pro-1.0.1-chromium.zip) из [Releases](https://github.com/ainodalok/lv-price-pro/releases).
+2. **На ПК:** распакуй архив → открой `chrome://extensions` (или `edge://extensions`) → включи **Режим разработчика** → **Загрузить распакованное** → выбери распакованную папку.
+3. **На Android (Kiwi / Lemur / Edge Canary):** *Расширения* → *Режим разработчика* → *+ (из .zip/.crx)* → выбери `lv-price-pro-1.0.1-chromium.zip`.
+
+### 3. iPhone / iPad (Safari) и Tampermonkey / Violentmonkey
+1. Скачай [lv-price-pro-1.0.1.user.js](https://github.com/ainodalok/lv-price-pro/releases/download/v1.0.1/lv-price-pro-1.0.1.user.js).
+2. **Safari на iOS / iPadOS:** поставь из App Store бесплатное приложение **Userscripts**, включи его в *Настройки → Safari → Расширения* и положи файл `lv-price-pro-1.0.1.user.js` в папку скриптов.
+3. **Любой браузер с Tampermonkey / Violentmonkey:** просто импортируй `.user.js`.
+
+---
+
+## Что умеет
+
+- **Перерисовка прямо поверх сайта:** работает на главной и страницах поиска `salidzini.lv` и `kurpirkt.lv`, не трогая страницы отзывов о магазинах (`/veikals/...`) и прочие разделы. Кнопка **«Оригинал»** в шапке мгновенно возвращает исходную страницу.
+- **Чёрный список магазинов и панель «Кто в выдаче»:** по умолчанию уже заблокированы `joom.com` и `anete.lv`. В сайдбаре видно, кто и сколько позиций занял (`joom.com · 47`): в один клик можно оставить только выбранный магазин, скрыть на текущий поиск или отправить в вечный ЧС (с кнопкой отмены). ЧС общий для обоих сайтов, плюс есть экспорт/импорт JSON для переноса между ПК и телефоном.
+- **3 варианта отображения и настройка кол-ва на странице:** **Таблица** (ультра-компактная), **Список** и **Сетка карточек**, выбор `30 / 50 / 100 / 200 / Все` позиций на странице и автоподгрузка 1–10 страниц сайта в фоне (вместо жалких 38 товаров на страницу) + кнопка `+ ещё 4 стр.`.
+- **Hover-zoom и мобильный просмотр:** на ПК при наведении на мелкую миниатюру всплывает крупное фото с ценой (не вылезает за края экрана); на телефоне или по клику открывается просмотрщик с прямой ссылкой в магазин.
+- **Умный поиск со знаками препинания и единицами измерения:**
+  - Адекватно разрезает слипшиеся названия из оптовых фидов вроде `16GB(2x8GB)/DDR5/6000MHz/CL36`, `8/256GB`, `ROG-STRIX-RTX4070-O12G`, но сохраняет дроби (`3.5mm`, `2.5"`, `15.6"`).
+  - Понимает `8 гб` = `8gb` = `8 GB` = `8/256GB`, `1tb` = `1000gb`, `usb-c` = `type-c`, латышскую диакритику (`ā/ē/ī/š/č/ž`) и не даёт ложных срабатываний (`8 gb` не матчит ноутбук «8-core 512GB»).
+  - Исправляет баг KurPirkt, где по запросу `ddr5` вылезала DDR4-память из-за того, что в названии категории перечислено `DDR2, DDR3, DDR4, DDR5`.
+  - Кнопка **«Добор вариантов»** сама подтягивает слитное/раздельное написание (`rtx 4070` + `rtx4070`, `16gb` + `16 gb`) и сливает результаты.
+- **Операторы поиска как в Google** — работают и в основном поиске, и в мгновенном локальном фильтре (0 мс):
+
+| Оператор | Пример | Что делает |
 |---|---|---|
-| `"..."` | `"ddr5 6000"` | Exact normalized phrase match |
-| `-word` / `-"phrase"` | `-sodimm -case -"screen protector"` | Exclude terms or phrases |
-| `(a \| b)` / `OR` | `rtx (4070 \| 4070ti) -super` | Logical OR and grouping |
-| `price:a..b` / `>N` / `<N` | `price:150..350`, `>100` | Price range filter |
-| `shop:` / `-shop:` | `-shop:joom,anete`, `shop:dateks,1a` | Per-query shop include/exclude |
-| `rating>=N` | `rating>=4.5` | Minimum shop rating (`salidzini.lv`) |
-| `stock:yes` / `fast:yes` | `stock:yes fast:yes` | In-stock / fast delivery only |
-| `cat:` / `-cat:` | `cat:ram`, `-cat:aksesuari` | Category filter |
-| `/regex/i` | `/cl3[0-6]/i` | Regular expression filter |
+| `"..."` | `"ddr5 6000"` | Точное совпадение фразы |
+| `-слово` / `-"фраза"` | `-sodimm -case -"screen protector"` | Жёсткое исключение |
+| `(a \| b)` / `OR` | `rtx (4070 \| 4070ti) -super` | Логическое ИЛИ и группировка |
+| `price:a..b` / `>N` / `<N` | `price:150..350`, `>100` | Диапазон цен |
+| `shop:` / `-shop:` | `-shop:joom,anete`, `shop:dateks,1a` | Фильтр по магазинам на запрос |
+| `rating>=N` | `rating>=4.5` | Минимальный рейтинг (`salidzini.lv`) |
+| `stock:yes` / `fast:yes` | `stock:yes fast:yes` | Только в наличии / быстрая доставка |
+| `cat:` / `-cat:` | `cat:ram`, `-cat:aksesuari` | Фильтр по категории |
+| `/regex/i` | `/cl3[0-6]/i` | Регулярное выражение |
 
-- **Price histogram («Убийца чехлов»):** Interactive 20-bucket price distribution chart with 1-click outlier floor detection (`✂ Отсечь мелочь`) to nuke cheap cases, cables, and glass from phone/hardware searches.
-- **Anti-spam & extras:** Auto-hides `Reklama` / `Ieskaties` ads, `Без аксессуаров` (LV/EN/RU stop-words), `Без б/у` (`Lietots`), deduplication, per-shop cap (`Макс. 1–3 / магаз` with inline expander), `+ Доставка` total-price sorting, clickable manufacturer **SKU** pills (`KF560C36BBEK2-16`, `SM-S921B`, `MTP03PX/A`), quick price-check links to **Amazon.de** and **Idealo.de**, 1-click jump `⇄ KurPirkt / Salidzini` keeping your filters, saved compare shortlist, dark/light themes, and toolbar quick-search popup.
+- **Гистограмма цен («Убийца чехлов»):** распределение цен над выдачей и кнопка **«✂ Отсечь мелочь»**, которая одним кликом убирает дешёвые чехлы, стёкла и кабели при поиске техники.
+- **Анти-спам и полезные мелочи:** авто-скрытие рекламы (`Reklama` / `Ieskaties`), тумблеры `Без аксессуаров` (стоп-слова LV/EN/RU), `Без б/у` (`Lietots`), склейка дублей, лимит `Макс. 1–3 / магаз` со спойлером, учёт доставки (`+ Доставка`), кликабельные **SKU** (`KF560C36BBEK2-16`, `SM-S921B`, `MTP03PX/A`), быстрые ссылки проверки на **Amazon.de** и **Idealo.de**, переход `⇄ KurPirkt / Salidzini` в один клик с сохранением фильтров, полка **«Отложить / Сравнить»**, тёмная и светлая темы, плюс быстрый поиск из popup-иконки в тулбаре браузера.
 
 ---
 
-## Repo Layout
+## Структура репозитория
 
-| Path | What it is |
+| Путь | Назначение |
 |---|---|
-| `src/core/tokenizer.js` | Punctuation-, decimal-, unit-, and diacritic-aware tokenizer + SKU extractor + variant generator |
-| `src/core/queryParser.js` | Recursive-descent Google-style boolean operator parser & upstream query extractor |
-| `src/core/filterEngine.js` | Filtering, relevance scoring, deduplication, shop spam radar, per-shop caps, and price histogram |
-| `src/core/fetcher.js` | Polite same-origin multi-page HTML loader and query variant expander |
-| `src/core/storage.js` | Cross-platform storage (`browser.storage.local` / `chrome.storage.local` / `GM.*` / `localStorage`) + JSON export/import |
-| `src/adapters/salidzini.js` | Live DOM parser, pagination, rating, delivery, and ad detector for `salidzini.lv` |
-| `src/adapters/kurpirkt.js` | Live DOM parser, pagination, stock, delivery, used-item, and promo detector for `kurpirkt.lv` |
-| `src/ui/` | Shadow DOM UI built purely with safe DOM APIs (`dom.js`, `icons.js`, `hoverZoom.js`, `priceHistogram.js`, `app.js`, `styles.css`) |
-| `src/popup/` | Browser toolbar quick-search popup for Chromium & Firefox |
-| `build.py` | Zero-dependency Python 3.10+ multi-target builder (Chromium, Firefox, Userscript, AMO source archive) |
-| `tests/` | 14-case V8 unit test suite (`unit_tests.js`) and local fixture test server (`test_server.py`) |
+| `src/core/tokenizer.js` | Умная токенизация (пунктуация, дроби, единицы, диакритика), извлечение SKU и вариантов запроса |
+| `src/core/queryParser.js` | Парсер Google-операторов (AST) и очистка базового запроса перед отправкой на сайт |
+| `src/core/filterEngine.js` | Фильтрация, скоринг, склейка дублей, лимит на магазин, статистика магазинов и гистограмма цен |
+| `src/core/fetcher.js` | Аккуратная same-origin подгрузка доп. страниц и вариантов написания |
+| `src/core/storage.js` | Кросс-платформенное хранилище (`browser.storage.local` / `chrome.storage.local` / `GM.*` / `localStorage`) и экспорт/импорт JSON |
+| `src/adapters/salidzini.js` | Парсер DOM, пагинации, рейтингов, доставки и рекламы для `salidzini.lv` |
+| `src/adapters/kurpirkt.js` | Парсер DOM, пагинации, наличия, доставки, б/у и промо для `kurpirkt.lv` |
+| `src/ui/` | Интерфейс в Shadow DOM на чистых DOM API (`dom.js`, `icons.js`, `hoverZoom.js`, `priceHistogram.js`, `app.js`, `styles.css`) |
+| `src/popup/` | Popup-окно быстрого поиска в тулбаре Chrome / Firefox |
+| `build.py` | Сборщик без зависимостей на Python 3.10+ (Chromium, Firefox, Userscript, архив исходников для AMO) |
+| `tests/` | Набор из 14 юнит-тестов (`unit_tests.js`) и локальный тестовый сервер с фикстурами (`test_server.py`) |
 
 ---
 
-## Building & Testing from Source
+## Сборка и тесты из исходников
 
-Requires only **Python 3.10+** (standard library only, no Node.js or npm dependencies):
+Нужен только **Python 3.10+** (только стандартная библиотека, без Node.js и npm):
 
 ```bash
 python3 build.py
 ```
 
-Outputs:
-- `dist/chromium/` and `dist/lv-price-pro-chromium.zip`
-- `dist/firefox/` and `dist/lv-price-pro-firefox.xpi`
+После сборки в `dist/` появятся:
+- `dist/chromium/` и `dist/lv-price-pro-chromium.zip`
+- `dist/firefox/` и `dist/lv-price-pro-firefox.xpi`
 - `dist/userscript/lv-price-pro.user.js`
-- `dist/lv-price-pro-source.zip` (clean source bundle for Mozilla AMO signing)
+- `dist/lv-price-pro-source.zip` (чистые исходники для подписи в Mozilla AMO)
 
-To run the local unit test suite and interactive fixture preview:
+Локальные юнит-тесты и интерактивное превью:
 
 ```bash
 python3 tests/test_server.py 8765
 ```
 
-Then open:
-- `http://127.0.0.1:8765/tests/unit_tests.html` (14 automated unit tests)
-- `http://127.0.0.1:8765/kingston-16gb-ddr5` (Salidzini.lv fixture)
-- `http://127.0.0.1:8765/cena.php?q=iphone+15` (KurPirkt.lv fixture)
+После запуска открой в браузере:
+- `http://127.0.0.1:8765/tests/unit_tests.html` — 14 юнит-тестов
+- `http://127.0.0.1:8765/kingston-16gb-ddr5` — фикстура Salidzini.lv
+- `http://127.0.0.1:8765/cena.php?q=iphone+15` — фикстура KurPirkt.lv
 
 ---
 
-## License & Disclaimer
+## Лицензия
 
-Licensed under the MIT License ([LICENSE](LICENSE)).
-
-This is an independent open-source project and is not affiliated with, sponsored by, or endorsed by `Salidzini.lv` or `KurPirkt.lv`. All trademarks belong to their respective owners.
+Проект распространяется под лицензией MIT ([LICENSE](LICENSE)). Не аффилирован с `Salidzini.lv` и `KurPirkt.lv`.

@@ -63,43 +63,49 @@ SVG_THUMB_PHONE = (
 
 
 def make_salidzini_page(offset: int) -> str:
+    # Tuple: (shop, rat, rev, href, title, price, is_ad, rec, deliv, stock, speed, extra_opts)
     page1_items = [
         # 2 Reklama items
-        ("m79.lv", "45", "15K", "/re13kred?t=2&id=1", "Kingston 16 GB DDR 5 6000 MHz CL36 KF560C36BBEAK2-16", "406,00 €", True, True, "6d 1,8€", "20+", "medium"),
-        ("anete.lv", "3", "42", "/re99ad?t=2&id=2", "Anete Promo Kingston 16GB DDR5", "499,00 €", True, False, "", "", ""),
-        # Spam items (joom / anete)
-        ("joom.com", "25", "110", "/click.php?itemid=101", "USB-C Cable for Kingston DDR5 Case Cover", "4,99 €", False, False, "", "", ""),
-        ("joom.com", "25", "110", "/click.php?itemid=102", "Kingston DDR5 Sticker Heatsink Thermal Pad", "6,50 €", False, False, "", "", ""),
-        ("anete.lv", "3", "42", "/click.php?itemid=103", "Kingston Fury 16GB DDR5 Overpriced Dropship", "389,00 €", False, False, "", "", ""),
-        # Real LV shop items with messy wholesaler punctuation
-        ("dateks.lv", "5", "8.4K", "/click.php?itemid=201", "Kingston FURY Beast 16GB(2x8GB)/DDR5/6000MHz/CL36 KF560C36BBEK2-16", "249,00 €", False, True, "1d 3,5€", "15+", "fast"),
-        ("dateks.lv", "5", "8.4K", "/click.php?itemid=202", "Kingston FURY Beast RGB 16GB(2x8GB)/DDR5/6000MHz/CL36 KF560C36BBEAK2-16", "265,00 €", False, True, "1d 3,5€", "8", "fast"),
-        ("1a.lv", "45", "12K", "/click.php?itemid=203", "Operatīvā atmiņa Kingston Fury Beast, 16GB, DDR5, 5600MHz, CL36", "242,90 €", False, True, "2d 0€", "20+", "fast"),
-        ("220.lv", "4", "9.3K", "/click.php?itemid=204", "Kingston 16GB DDR5 5600MT/s SODIMM KCP556SS8-16", "219,50 €", False, True, "2d 2,5€", "10+", "medium"),
-        ("rdveikals.lv", "45", "6.1K", "/click.php?itemid=205", "Kingston ValueRAM 16GB DDR5 5200MHz CL42 KVR52U42BS8-16", "231,00 €", False, False, "2d 2,99€", "5", "fast"),
-        ("balticdata.lv", "45", "3.2K", "/click.php?itemid=206", "Kingston FURY Impact 16GB DDR5-6000 SODIMM Laptop", "258,00 €", False, True, "3d 4,0€", "4", "medium"),
-        ("aio.lv", "4", "2.1K", "/click.php?itemid=207", "Kingston Fury Renegade 16GB/DDR5/6400MHz/CL32 KF564C32RS-16", "274,80 €", False, False, "4d 3,0€", "12", "medium"),
-        ("euronics.lv", "45", "5.5K", "/click.php?itemid=208", "Kingston Fury Beast Black 16GB DDR5 6000MHz (KF560C30BB-16)", "254,00 €", False, True, "1d 0€", "20+", "fast"),
+        ("m79.lv", "45", "15K", "/re13kred?t=2&id=1", "Kingston 16 GB DDR 5 6000 MHz CL36 KF560C36BBEAK2-16", "406,00 €", True, True, "6d 1,8€", "20+", "medium", {}),
+        ("anete.lv", "3", "42", "/re99ad?t=2&id=2", "Anete Promo Kingston 16GB DDR5", "499,00 €", True, False, "", "", "", {}),
+        # Marketplace / accessory items
+        ("joom.com", "25", "110", "/click.php?itemid=101", "USB-C Cable for Kingston DDR5 Case Cover", "4,99 €", False, False, "", "", "", {}),
+        ("joom.com", "25", "110", "/click.php?itemid=102", "Kingston DDR5 Sticker Heatsink Thermal Pad", "6,50 €", False, False, "", "", "", {}),
+        ("maxtrade.lv", "3", "42", "/click.php?itemid=103", "Kingston Fury 16GB DDR5 Promo Offer", "229,00 €", False, False, "", "", "", {"vat_zero": True}),
+        # Real LV shop items with pickup (.fa-shop), free-shipping threshold, and unit price
+        ("dateks.lv", "5", "8.4K", "/click.php?itemid=201", "Kingston FURY Beast 16GB(2x8GB)/DDR5/6000MHz/CL36 KF560C36BBEK2-16", "249,00 €", False, True, "1-2d 3,5€", "15+", "fast", {"truck_title": "Piegāde: 3.50€, bezmaksas virs 50€", "pickup": "1d 0€"}),
+        ("dateks.lv", "5", "8.4K", "/click.php?itemid=202", "Kingston FURY Beast RGB 16GB(2x8GB)/DDR5/6000MHz/CL36 KF560C36BBEAK2-16", "265,00 €", False, True, "1d 3,5€", "8", "fast", {"pickup": "1d 0€"}),
+        ("1a.lv", "45", "12K", "/click.php?itemid=203", "Operatīvā atmiņa Kingston Fury Beast, 16GB, DDR5, 5600MHz, CL36", "242,90 €", False, True, "2d 0€", "20+", "fast", {"pickup": "2d 0€"}),
+        ("220.lv", "4", "9.3K", "/click.php?itemid=204", "Kingston 16GB DDR5 5600MT/s SODIMM KCP556SS8-16", "219,50 €", False, True, "2d 2,5€", "10+", "medium", {}),
+        ("rdveikals.lv", "45", "6.1K", "/click.php?itemid=205", "Kingston ValueRAM 16GB DDR5 5200MHz CL42 KVR52U42BS8-16", "231,00 €", False, False, "2d 2,99€", "5", "fast", {"pickup": "1d 0€"}),
+        ("balticdata.lv", "45", "3.2K", "/click.php?itemid=206", "Kingston FURY Impact 16GB DDR5-6000 SODIMM Laptop", "258,00 €", False, True, "3d 4,0€", "4", "medium", {}),
+        ("aio.lv", "4", "2.1K", "/click.php?itemid=207", "Kingston Fury Renegade 16GB/DDR5/6400MHz/CL32 KF564C32RS-16", "274,80 €", False, False, "4d 3,0€", "12", "medium", {"unit_price": "12,50 €/kg"}),
+        ("euronics.lv", "45", "5.5K", "/click.php?itemid=208", "Kingston Fury Beast Black 16GB DDR5 6000MHz (KF560C30BB-16)", "254,00 €", False, True, "1d 0€", "20+", "fast", {"pickup": "šodien 0€"}),
     ]
     page2_items = [
-        ("m79.lv", "45", "15K", "/click.php?itemid=301", "Kingston FURY Beast White 16GB/DDR5/6000MHz/CL30 KF560C30BWE-16", "259,90 €", False, True, "2d 1,8€", "20+", "fast"),
-        ("oreol.eu", "45", "1.4K", "/click.php?itemid=302", "Kingston Fury Beast 16GB DDR5 5600MHz CL40", "238,50 €", False, False, "3d 3,5€", "6", "medium"),
-        ("joom.com", "25", "110", "/click.php?itemid=303", "Joom Fake RGB RAM Cooler Cover", "8,99 €", False, False, "", "", ""),
-        ("dateks.lv", "5", "8.4K", "/click.php?itemid=304", "Kingston FURY Beast EXPO 16GB DDR5 6000MHz CL30", "269,00 €", False, True, "1d 3,5€", "10", "fast"),
-        ("capital.lv", "45", "1.9K", "/click.php?itemid=305", "Kingston Server Premier 16GB DDR5 4800MT/s ECC", "299,00 €", False, False, "2d 4,9€", "3", "medium"),
+        ("m79.lv", "45", "15K", "/click.php?itemid=301", "Kingston FURY Beast White 16GB/DDR5/6000MHz/CL30 KF560C30BWE-16", "259,90 €", False, True, "2d 1,8€", "20+", "fast", {}),
+        ("oreol.eu", "45", "1.4K", "/click.php?itemid=302", "Kingston Fury Beast 16GB DDR5 5600MHz CL40", "238,50 €", False, False, "3d 3,5€", "6", "medium", {}),
+        ("joom.com", "25", "110", "/click.php?itemid=303", "Joom Fake RGB RAM Cooler Cover", "8,99 €", False, False, "", "", "", {}),
+        ("dateks.lv", "5", "8.4K", "/click.php?itemid=304", "Kingston FURY Beast EXPO 16GB DDR5 6000MHz CL30", "269,00 €", False, True, "1d 3,5€", "10", "fast", {"pickup": "1d 0€"}),
+        ("capital.lv", "45", "1.9K", "/click.php?itemid=305", "Kingston Server Premier 16GB DDR5 4800MT/s ECC", "299,00 €", False, False, "2d 4,9€", "3", "medium", {}),
     ]
     rows = page1_items if offset == 0 else page2_items
 
     cards = []
-    for shop, rat, rev, href, title, price, is_ad, rec, deliv, stock, speed in rows:
+    for shop, rat, rev, href, title, price, is_ad, rec, deliv, stock, speed, opts in rows:
         ad_div = '<div style="position:absolute;background-color:green;color:white;">Reklama</div>' if is_ad else ""
         rec_cls = " recommended" if rec else ""
+        vat_html = " <span>PVN 0%</span>" if opts.get("vat_zero") else ""
+        unit_html = f' <span class="unit-price">{opts["unit_price"]}</span>' if opts.get("unit_price") else ""
         deliv_html = ""
-        if deliv or stock:
+        if deliv or stock or opts.get("pickup"):
             sp_html = f'<span class="fa-solid fa-circle-check delivery-{speed}"></span>' if speed else ""
-            tr_html = f'<i class="fa-solid fa-truck" title="Piegāde: {deliv}"></i>{deliv}' if deliv else ""
+            truck_title = opts.get("truck_title", f"Piegāde: {deliv}")
+            tr_html = f'<i class="fa-solid fa-truck" title="{truck_title}"></i>{deliv}' if deliv else ""
+            pk_val = opts.get("pickup", "")
+            pk_html = f'<i class="fa-solid fa-shop" title="Saņemšana veikalā: {pk_val}"></i>{pk_val}' if pk_val else ""
             st_html = f'<i class="fa-solid fa-box" title="Noliktavā: {stock}"></i> {stock}' if stock else ""
-            deliv_html = f'<div class="delivery">{sp_html}{tr_html}{st_html}</div>'
+            deliv_html = f'<div class="delivery">{sp_html}{tr_html}{pk_html}{st_html}</div>'
         cards.append(f"""
         <article>
           <a class="shop" href="/veikals/{shop}"><strong>{shop}</strong><span class="rating-{rat}">{rev}</span></a>
@@ -108,7 +114,7 @@ def make_salidzini_page(offset: int) -> str:
             {ad_div}
             <h2>{title}</h2>
             <span>Operatīvā atmiņa (RAM)</span>
-            <data>{price}</data>
+            <data>{price}{vat_html}{unit_html}</data>
             {deliv_html}
           </a>
         </article>""")
@@ -357,6 +363,42 @@ CF_CHALLENGE_HTML = """<!doctype html>
 </html>"""
 
 
+SHOP_LEGAL_FIXTURES = {
+    "dateks.lv": ('SIA "Dateks Grupa"', "40103269310"),
+    "1a.lv": ('SIA "Kesko Senukai Digital"', "40203097250"),
+    "220.lv": ('SIA "Pigu Latvia"', "40003835469"),
+    "rdveikals.lv": ('SIA "MK TRADE"', "40003594670"),
+    "euronics.lv": ('SIA "Euronics Latvia"', "40103217720"),
+    "maxtrade.lv": ('Sabiedrība ar ierobežotu atbildību "HEMAT"', "40003044399"),
+    "vienmer.lv": ('SIA "VIENMĒR"', "40103535607"),
+}
+
+
+def make_shop_profile_page(shop_slug: str, site: str = "salidzini") -> str:
+    clean = (shop_slug or "").strip()
+    key = clean.lower()
+    legal_name, reg_nr = SHOP_LEGAL_FIXTURES.get(key, (f'SIA "{clean or "Demo Veikals"}"', "40103999123"))
+    return f"""<!doctype html>
+<html lang="lv" data-lvpp-test-site="{site}">
+<head><meta charset="utf-8"><title>{clean} — Veikala profils</title></head>
+<body>
+  <main>
+    <h1>Veikals {clean}</h1>
+    <div class="shop-details">
+      <p>Nosaukums: {legal_name}</p>
+      <p>Reģistrācijas Nr.: {reg_nr}</p>
+      <p>Adrese: Rīga, LV-1010</p>
+      <p>Tālr.: +371 29123456</p>
+      <p>IBAN: LV80HABA0551012345678</p>
+    </div>
+    <div id="reviews" class="shop-reviews">
+      <p>Lietotāja atsauksme: labs veikals (decoy Reģ.nr. 50003582081)</p>
+    </div>
+  </main>
+</body>
+</html>"""
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -393,6 +435,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if parsed.path == "/dist/chromium/popup/popup.js":
             js = (ROOT / "dist/chromium/popup/popup.js").read_text(encoding="utf-8")
             return self.send_text(js, "application/javascript")
+        if parsed.path.startswith("/veikals/"):
+            shop_slug = urllib.parse.unquote(parsed.path[len("/veikals/"):]).strip("/")
+            return self.send_text(make_shop_profile_page(shop_slug, site="salidzini"), "text/html")
+        if parsed.path == "/veikals.php":
+            shop_slug = (qs.get("shop", [""])[0] or "").strip()
+            return self.send_text(make_shop_profile_page(shop_slug, site="kurpirkt"), "text/html")
         if parsed.path == "/kingston-16gb-ddr5":
             offset = int(qs.get("offset", ["0"])[0])
             return self.send_text(make_salidzini_page(offset), "text/html")

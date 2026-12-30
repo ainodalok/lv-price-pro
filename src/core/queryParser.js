@@ -308,8 +308,8 @@ function lexQuery(raw) {
       continue;
     }
 
-    // Ignore incomplete trailing operator prefixes while user is actively typing ("shop:", "price:", "cat:", "-")
-    if (/^(?:price|cena|цена|shop|store|veikals|магаз|rating|reitings|рейтинг|cat|category|kat):$/i.test(word)) {
+    // Ignore incomplete trailing operator prefixes while user is actively typing ("shop:", "price:", "cat:", "days<=")
+    if (/^(?:(?:price|cena|цена|shop|store|veikals|магаз|rating|reitings|рейтинг|cat|category|kat|pvn0|pickup|days):|days<=?)$/i.test(word)) {
       continue;
     }
 
@@ -557,6 +557,49 @@ function tryParseOperator(word, negated) {
     return { type: 'FAST_DELIVERY', negated };
   }
 
+  // pvn0:no / pvn0:yes / -pvn0
+  if (negated && /^pvn0$/i.test(word)) {
+    return { type: 'VAT_ZERO', expectVatZero: true, negated: true };
+  }
+  const pvnMatch = word.match(/^pvn0:(.+)$/i);
+  if (pvnMatch) {
+    const val = pvnMatch[1].toLowerCase();
+    if (/^(?:no|false|0)$/.test(val)) {
+      return { type: 'VAT_ZERO', expectVatZero: false, negated };
+    }
+    if (/^(?:yes|true|1)$/.test(val)) {
+      return { type: 'VAT_ZERO', expectVatZero: true, negated };
+    }
+    return { type: 'INVALID_OP', raw: word };
+  }
+
+  // pickup:yes / pickup:no
+  const pickupMatch = word.match(/^pickup:(.+)$/i);
+  if (pickupMatch) {
+    const val = pickupMatch[1].toLowerCase();
+    if (/^(?:yes|true|1)$/.test(val)) {
+      return { type: 'PICKUP', wantPickup: true, negated };
+    }
+    if (/^(?:no|false|0)$/.test(val)) {
+      return { type: 'PICKUP', wantPickup: false, negated };
+    }
+    return { type: 'INVALID_OP', raw: word };
+  }
+
+  // days<=N | days<N | days:N | days:<=N | days:<N
+  const daysMatch = word.match(/^days(?::(<=|<)?|(<=|<))(\d+)$/i);
+  if (daysMatch) {
+    const val = Number(daysMatch[3]);
+    if (Number.isFinite(val) && val >= 0) {
+      const op = daysMatch[1] || daysMatch[2] || '<=';
+      return { type: 'DELIVERY_DAYS', op, value: val, negated };
+    }
+    return { type: 'INVALID_OP', raw: word };
+  }
+  if (/^days:/i.test(word)) {
+    return { type: 'INVALID_OP', raw: word };
+  }
+
   return null;
 }
 
@@ -669,6 +712,9 @@ export function parseQuery(raw, options = {}) {
         t.type === 'CATEGORY' ||
         t.type === 'STOCK' ||
         t.type === 'FAST_DELIVERY' ||
+        t.type === 'VAT_ZERO' ||
+        t.type === 'PICKUP' ||
+        t.type === 'DELIVERY_DAYS' ||
         t.type === 'LPAREN'
     ),
   };
@@ -850,7 +896,8 @@ function evalNode(node, item, price, inNot) {
 
     case 'SHOP': {
       const shopNorm = stripDiacritics(item.shop || '');
-      return node.shops.some((s) => shopNorm.includes(s));
+      const canonNorm = stripDiacritics(item.canonicalShop || '');
+      return node.shops.some((s) => shopNorm.includes(s) || (canonNorm && canonNorm.includes(s)));
     }
 
     case 'RATING': {
@@ -872,6 +919,19 @@ function evalNode(node, item, price, inNot) {
 
     case 'FAST_DELIVERY':
       return item.deliverySpeed === 'fast';
+
+    case 'VAT_ZERO':
+      return node.expectVatZero ? Boolean(item.isVatZero) : !item.isVatZero;
+
+    case 'PICKUP':
+      return node.wantPickup ? Boolean(item.pickupAvailable) : !item.pickupAvailable;
+
+    case 'DELIVERY_DAYS': {
+      const maxDays = item.deliveryDaysMax;
+      if (maxDays == null || !Number.isFinite(maxDays)) return false;
+      if (node.op === '<') return maxDays < node.value;
+      return maxDays <= node.value;
+    }
 
     default:
       return true;

@@ -1,10 +1,12 @@
 // Hardened live DOM & HTML parser + URL builder for kurpirkt.lv
 
+import { canonicalShop } from '../core/shopNormalizer.js';
 import { extractSkus } from '../core/tokenizer.js';
 import {
-  extractShippingCost,
   OUT_OF_STOCK_RE,
+  parseDaysRange,
   parseEuroNumber,
+  parseShippingDetails,
   stripCfChallengeParams,
   USED_BADGE_RE,
   USED_TITLE_RE,
@@ -40,6 +42,7 @@ export const kurpirktAdapter = {
   id: 'kurpirkt',
   name: 'KurPirkt.lv',
   supportsRatings: false,
+  supportsPickup: false,
   pageSize: PAGE_SIZE,
 
   matchesHost(hostname) {
@@ -208,7 +211,9 @@ export const kurpirktAdapter = {
 
       const priceSpan = card.querySelector('.price [itemprop="price"]');
       const priceContainer = card.querySelector('.price, .campaignprice');
-      const price = parseEuroNumber(priceSpan?.textContent?.trim() || priceContainer?.textContent);
+      const priceText = priceContainer?.textContent || '';
+      const price = parseEuroNumber(priceSpan?.textContent?.trim() || priceText);
+      const isVatZero = /PVN\s*0%/i.test(priceText);
 
       const imgEl = productLink.querySelector('.image img.resimg, img.resimg, .image img');
       const imgCandidates = [
@@ -237,10 +242,18 @@ export const kurpirktAdapter = {
 
       const delivEl = shopWrap?.querySelector('.delivery');
       let deliveryCost = null;
+      let freeShippingThreshold = null;
+      let deliveryDaysMin = null;
+      let deliveryDaysMax = null;
       const summaryParts = [];
       if (delivEl) {
         const delivText = (delivEl.textContent || '').replace(/\s+/g, ' ').trim();
-        deliveryCost = extractShippingCost(delivText);
+        const ship = parseShippingDetails(delivText);
+        deliveryCost = ship.deliveryCost;
+        freeShippingThreshold = ship.freeShippingThreshold;
+        const days = parseDaysRange(delivText);
+        deliveryDaysMin = days.min;
+        deliveryDaysMax = days.max;
         if (deliveryCost != null) {
           summaryParts.push(
             deliveryCost === 0
@@ -257,6 +270,13 @@ export const kurpirktAdapter = {
       const deliverySummary = summaryParts.join('  ');
 
       const badges = [];
+      if (isVatZero) {
+        badges.push({
+          label: 'PVN 0%',
+          title: 'PVN 0% — проверьте, включён ли 21% НДС для физлица',
+          tone: 'warn',
+        });
+      }
       if (isUsed) {
         badges.push({ label: 'Lietots', title: 'Lietota prece (б/у)', tone: 'danger' });
       }
@@ -273,10 +293,13 @@ export const kurpirktAdapter = {
         url: absUrl(href, origin, false),
         shop,
         shopUrl,
+        canonicalShop: canonicalShop(shop, shopUrl),
         rating: null,
         reviews: '',
         price,
         serviceFee: null,
+        isVatZero,
+        nativeUnitPrice: null,
         badges,
         category,
         image,
@@ -286,6 +309,13 @@ export const kurpirktAdapter = {
         isUsed,
         skus: extractSkus(title),
         deliveryCost,
+        freeShippingThreshold,
+        deliveryDaysMin,
+        deliveryDaysMax,
+        pickupAvailable: false,
+        pickupFee: null,
+        pickupDaysMin: null,
+        pickupDaysMax: null,
         stockText,
         inStock,
         deliverySpeed: null,

@@ -142,7 +142,7 @@ def api_request(
     if send_auth is None:
         send_auth = (urllib.parse.urlparse(url).hostname or "").lower() == "addons.mozilla.org"
     headers = {
-        "User-Agent": "LVPricePro-AMO-Signer/1.3",
+        "User-Agent": "LVPricePro-AMO-Signer/1.4",
     }
     if send_auth:
         headers["Authorization"] = f"JWT {make_jwt(issuer, secret)}"
@@ -200,6 +200,60 @@ def find_gh_cli() -> str | None:
     return None
 
 
+def update_firefox_updates_json(
+    guid: str,
+    version: str,
+    xpi_sha256: str,
+    gecko_min: str = "140.0",
+    android_min: str = "142.0",
+) -> Path:
+    """Upsert the signed XPI entry in repo-root updates.json for Firefox self-hosted auto-updates."""
+    updates_path = ROOT / "updates.json"
+    if updates_path.exists():
+        data = json.loads(updates_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    else:
+        data = {}
+
+    addons = data.setdefault("addons", {})
+    addon_entry = addons.setdefault(guid, {})
+    updates = addon_entry.setdefault("updates", [])
+
+    new_entry = {
+        "version": version,
+        "update_link": (
+            f"https://github.com/ainodalok/lv-price-pro/releases/download/"
+            f"v{version}/lv-price-pro-{version}-firefox-signed.xpi"
+        ),
+        "update_hash": f"sha256:{xpi_sha256}",
+        "applications": {
+            "gecko": {
+                "strict_min_version": gecko_min,
+            },
+            "gecko_android": {
+                "strict_min_version": android_min,
+            },
+        },
+    }
+
+    replaced = False
+    for idx, item in enumerate(updates):
+        if isinstance(item, dict) and item.get("version") == version:
+            updates[idx] = new_entry
+            replaced = True
+            break
+    if not replaced:
+        updates.append(new_entry)
+
+    updates_path.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return updates_path
+
+
 def main():
     issuer, secret = load_credentials()
 
@@ -207,7 +261,8 @@ def main():
     xpi_path = DIST / "lv-price-pro-firefox.xpi"
     src_path = DIST / "lv-price-pro-source.zip"
 
-    if "--no-build" not in sys.argv:
+    fresh_build = "--no-build" not in sys.argv
+    if fresh_build:
         print("Building fresh dist/ via build.py...")
         subprocess.run([sys.executable, str(ROOT / "build.py")], check=True)
     elif not manifest_path.exists() or not xpi_path.exists():
@@ -215,7 +270,10 @@ def main():
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     version = manifest["version"]
-    guid = manifest["browser_specific_settings"]["gecko"]["id"]
+    bss = manifest["browser_specific_settings"]
+    guid = bss["gecko"]["id"]
+    gecko_min = bss["gecko"].get("strict_min_version", "140.0")
+    android_min = bss.get("gecko_android", {}).get("strict_min_version", "142.0")
     print(f"Submitting {guid} v{version} (unlisted) to Mozilla AMO...")
 
     # Step 1: Upload unsigned XPI for validation
@@ -244,7 +302,7 @@ def main():
     # Step 3: Create unlisted version (with 404 first-time addon creation & 400/409 already-exists resume)
     guid_enc = urllib.parse.quote(guid, safe="")
     version_enc = urllib.parse.quote(version, safe="")
-    approval_notes = "Zero-dependency vanilla JS bundle built with Python 3.10+ stdlib via build.py."
+    approval_notes = "Zero-dependency vanilla JS bundle built with Python 3.10+ stdlib via build.py (see BUILD_AMO.md)."
     ver_fields = {
         "upload": upload_uuid,
         "approval_notes": approval_notes,
@@ -351,15 +409,31 @@ def main():
         names = set(zf.namelist())
         if "META-INF/mozilla.rsa" not in names:
             raise RuntimeError("Downloaded XPI is missing META-INF/mozilla.rsa signature!")
+    xpi_sha256 = hashlib.sha256(signed_bytes).hexdigest()
     print(f"  Signed & verified: {out_xpi} ({len(signed_bytes) / 1024:.1f} KB, META-INF/mozilla.rsa OK)")
 
-    # Stage sibling release artifacts if missing so SHA256SUMS is never incomplete
-    staging_map = [
+    # Auto-update Firefox self-hosted updates.json with the verified XPI sha256
+    updates_path = update_firefox_updates_json(guid, version, xpi_sha256, gecko_min, android_min)
+    print(f"  Updated {updates_path.name} (v{version}, sha256:{xpi_sha256[:16]}...)")
+
+    # Stage sibling release artifacts (versioned + stable latest userscript filenames for @updateURL/@downloadURL)
+    versioned_staging = [
         (DIST / "lv-price-pro-chromium.zip", RELEASE / f"lv-price-pro-{version}-chromium.zip"),
         (DIST / "userscript" / "lv-price-pro.user.js", RELEASE / f"lv-price-pro-{version}.user.js"),
     ]
-    for src_artifact, dst_artifact in staging_map:
-        if not dst_artifact.exists() and src_artifact.exists():
+    for src_artifact, dst_artifact in versioned_staging:
+        if src_artifact.exists() and (fresh_build or not dst_artifact.exists()):
+            shutil.copy2(src_artifact, dst_artifact)
+            print(f"  Staged {src_artifact.relative_to(ROOT)} -> {dst_artifact.relative_to(ROOT)}")
+
+    latest_user_js = RELEASE / "lv-price-pro.user.js"
+    latest_meta_js = RELEASE / "lv-price-pro.meta.js"
+    latest_staging = [
+        (DIST / "userscript" / "lv-price-pro.user.js", latest_user_js),
+        (DIST / "userscript" / "lv-price-pro.meta.js", latest_meta_js),
+    ]
+    for src_artifact, dst_artifact in latest_staging:
+        if src_artifact.exists():
             shutil.copy2(src_artifact, dst_artifact)
             print(f"  Staged {src_artifact.relative_to(ROOT)} -> {dst_artifact.relative_to(ROOT)}")
 
@@ -369,6 +443,8 @@ def main():
         f"lv-price-pro-{version}-firefox-signed.xpi",
         f"lv-price-pro-{version}-chromium.zip",
         f"lv-price-pro-{version}.user.js",
+        "lv-price-pro.user.js",
+        "lv-price-pro.meta.js",
     ]
     sum_lines = []
     for fname in rel_files:
@@ -379,29 +455,31 @@ def main():
     sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8", newline="\n")
     print("  Updated SHA256SUMS:\n" + "\n".join("    " + l for l in sum_lines))
 
+    upload_assets = [str(out_xpi)]
+    for extra_asset in (latest_user_js, latest_meta_js):
+        if extra_asset.exists():
+            upload_assets.append(str(extra_asset))
+    upload_assets.append(f"{sums_path}#SHA256SUMS.txt")
+
     gh = find_gh_cli()
     if gh and "--no-gh" not in sys.argv:
         tag = f"v{version}"
-        gh_cmd = [
-            gh,
-            "release",
-            "upload",
-            tag,
-            str(out_xpi),
-            f"{sums_path}#SHA256SUMS.txt",
-            "--clobber",
-        ]
-        print(f"  Uploading signed XPI & SHA256SUMS to GitHub Release {tag}...")
+        gh_cmd = [gh, "release", "upload", tag, *upload_assets, "--clobber"]
+        print(f"  Uploading signed XPI, userscript latest assets & SHA256SUMS to GitHub Release {tag}...")
         try:
             subprocess.run(gh_cmd, cwd=str(ROOT), check=True)
-            print(f"  DONE! Signed Firefox XPI is now live on GitHub Release {tag}.")
+            print(f"  DONE! Signed Firefox XPI & userscript auto-update assets are now live on GitHub Release {tag}.")
         except (subprocess.CalledProcessError, OSError) as exc:
-            manual_cmd = f'gh release upload {tag} "{out_xpi}" "{sums_path}#SHA256SUMS.txt" --clobber'
+            quoted = " ".join(f'"{a}"' for a in upload_assets)
+            manual_cmd = f"gh release upload {tag} {quoted} --clobber"
             print(f"  WARNING: GitHub Release upload failed ({exc}).", file=sys.stderr)
             print("  Signed XPI and SHA256SUMS are preserved locally in release/.", file=sys.stderr)
             print(f"  Run manually to finish upload:\n    {manual_cmd}", file=sys.stderr)
     else:
         print("  Skipped GitHub Release upload (--no-gh or gh CLI not found).")
+
+    print("\n  IMPORTANT — Publish Firefox auto-update manifest so clients receive v" + version + ":")
+    print(f'    git add updates.json && git commit -m "chore: update Firefox updates.json for v{version}" && git push')
 
 
 if __name__ == "__main__":

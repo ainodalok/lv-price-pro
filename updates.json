@@ -1,0 +1,21 @@
+{
+  "addons": {
+    "lv-price-pro@local.extension": {
+      "updates": [
+        {
+          "version": "1.3.0",
+          "update_link": "https://github.com/ainodalok/lv-price-pro/releases/download/v1.3.0/lv-price-pro-1.3.0-firefox-signed.xpi",
+          "update_hash": "sha256:374841b4c8a1952a91477750d98a310dcfe34102ecbebb3d7b843ec7fadfeeac",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "140.0"
+            },
+            "gecko_android": {
+              "strict_min_version": "142.0"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

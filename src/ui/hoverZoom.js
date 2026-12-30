@@ -3,6 +3,16 @@
 
 import { h, safeUrl } from './dom.js';
 
+const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+function releaseDecodedImage(img) {
+  if (!img) return;
+  img.onload = null;
+  img.onerror = null;
+  img.src = BLANK_GIF;
+  img.removeAttribute('src');
+}
+
 export class HoverZoomController {
   constructor(shadowRoot, getEnabled) {
     this.root = shadowRoot;
@@ -265,11 +275,19 @@ export class HoverZoomController {
     this.popover.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
   }
 
+  isOpen() {
+    return Boolean(
+      this.popover?.classList.contains('is-visible') ||
+      this.lightbox?.classList.contains('is-open')
+    );
+  }
+
   hidePopover() {
     clearTimeout(this.hideTimer);
     this._popToken++;
     this.activeTarget = null;
     this.popover?.classList.remove('is-visible');
+    releaseDecodedImage(this.popImg);
   }
 
   openLightbox({ zoomSrc, thumbSrc, src, title, price, shop, url }) {
@@ -303,5 +321,6 @@ export class HoverZoomController {
   closeLightbox() {
     this._lbToken++;
     this.lightbox?.classList.remove('is-open');
+    releaseDecodedImage(this.lbImg);
   }
 }

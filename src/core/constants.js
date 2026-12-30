@@ -1,13 +1,12 @@
 // Default settings, presets, accessory rules, and unit constants
 
-export const APP_VERSION = '1.3.0';
-export const RULES_VERSION = 3;
+export const APP_VERSION = '1.4.0';
+export const RULES_VERSION = 4;
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';
 
 export const DEFAULT_BLACKLIST_SUGGESTIONS = [
   'joom.com',
-  'anete.lv',
   'aliexpress.com',
   'temu.com',
   'fruugo.lv',
@@ -15,28 +14,37 @@ export const DEFAULT_BLACKLIST_SUGGESTIONS = [
   'kaufland.de',
 ];
 
-export const TRUSTED_LV_SHOPS = [
-  'dateks.lv',
+export const HYBRID_MARKETPLACE_SHOPS = [
   '1a.lv',
   '220.lv',
+  'ksenukai.lv',
+];
+
+export const TRUSTED_LV_SHOPS = [
+  'dateks.lv',
   'rdveikals.lv',
   'euronics.lv',
   'tet.lv',
   'balticdata.lv',
-  'm79.lv',
-  'aio.lv',
   'capital.lv',
-  'elkor.lv',
-  'ksenukai.lv',
-  'k-senukai.lv',
   'oreol.eu',
   'lmt.lv',
   'bite.lv',
   'tele2.lv',
   'depo.lv',
-  'cenuklubs.lv',
   'pta.lv',
+];
+
+export const V4_REMOVED_TRUSTED = [
+  'elkor.lv',
+  'cenuklubs.lv',
   'ff.lv',
+  'k-senukai.lv',
+  '1a.lv',
+  '220.lv',
+  'ksenukai.lv',
+  'm79.lv',
+  'aio.lv',
 ];
 
 // High-precision multilingual accessory / spare-part / insurance stop-words (LV / EN / RU / PL / LT / CZ / DE)
@@ -124,6 +132,7 @@ export const VALID_PER_PAGE = [0, 30, 50, 100, 200];
 export const VALID_VIEW_MODES = ['table', 'list', 'grid'];
 export const VALID_SORT_MODES = ['price_asc', 'price_desc', 'relevance', 'rating_desc', 'shop_asc'];
 export const VALID_THEMES = ['dark', 'light'];
+export const VALID_DELIVERY_MODES = ['courier', 'pickup'];
 
 export const DEFAULT_SETTINGS = {
   enabled: true,
@@ -137,12 +146,16 @@ export const DEFAULT_SETTINGS = {
   deduplicate: true,
   maxPerShop: 0,
   includeDeliveryInPrice: false,
+  deliveryMode: 'courier',
+  hideVatZero: false,
+  hidePtacListed: false,
+  onlyPickup: false,
   hoverZoom: true,
   onlyTrustedShops: false,
   onlyInStock: false,
   minRating: 0,
   sortBy: 'price_asc',
-  blacklistedShops: ['joom.com', 'anete.lv'],
+  blacklistedShops: [],
   trustedShops: [...TRUSTED_LV_SHOPS],
   rulesVersion: RULES_VERSION,
   accessoryRulesCustom: false,

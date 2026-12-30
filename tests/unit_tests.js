@@ -1,9 +1,26 @@
-// Comprehensive 26-test V8 unit suite covering tokenizer, operators, parsers,
-// security/ReDoS/storage hardening, Cloudflare safety, and real iPhone 18 listings.
+// Comprehensive 32-test V8 unit suite covering tokenizer, operators, parsers,
+// security/ReDoS/storage hardening, Cloudflare safety, real iPhone 18 listings,
+// and v1.4.0 PTAC Shield, Shop Normalizer, Honest Pricing, StagingBuffer & Fallback Parser.
 
+import { parseWithFallback } from '../src/adapters/fallbackParser.js';
 import { kurpirktAdapter } from '../src/adapters/kurpirkt.js';
-import { parseEuroNumber, salidziniAdapter } from '../src/adapters/salidzini.js';
-import { applyPipeline, buildPriceHistogram, isLikelyAccessory } from '../src/core/filterEngine.js';
+import {
+  parseDaysRange,
+  parseEuroNumber,
+  parseShippingDetails,
+  salidziniAdapter,
+} from '../src/adapters/salidzini.js';
+import { DEFAULT_SETTINGS, TRUSTED_LV_SHOPS } from '../src/core/constants.js';
+import { clearHostCooldown, getGateStatus } from '../src/core/fetchGate.js';
+import {
+  applyPipeline,
+  buildPriceHistogram,
+  computeBayesianRating,
+  getEffectivePrice,
+  isDeliveryCostUnknown,
+  isLikelyAccessory,
+} from '../src/core/filterEngine.js';
+import { matchPtacShop } from '../src/core/ptacMatcher.js';
 import {
   evaluateQuery,
   extractMinPriceFromQuery,
@@ -11,9 +28,13 @@ import {
   isSafeRegexPattern,
   parseQuery,
 } from '../src/core/queryParser.js';
-import { classifyResponseError, isChallengeDocument } from '../src/core/safety.js';
+import { classifyResponseError, isChallengeDocument, parseRetryAfterMs } from '../src/core/safety.js';
+import { extractShopLegalInfo } from '../src/core/shopLegalCache.js';
+import { canonicalShop } from '../src/core/shopNormalizer.js';
+import { StagingBuffer } from '../src/core/stagingBuffer.js';
 import { mergeSettings } from '../src/core/storage.js';
 import { buildSearchIndex, extractSkus, generateQueryVariants } from '../src/core/tokenizer.js';
+import { PTAC_SNAPSHOT } from '../src/data/ptacSnapshot.js';
 import { safeUrl } from '../src/ui/dom.js';
 
 export function runAllTests() {
@@ -35,10 +56,23 @@ export function runAllTests() {
       source: extra.source || 'salidzini',
       title,
       shop: extra.shop || 'dateks.lv',
+      shopUrl: extra.shopUrl || '',
+      canonicalShop: extra.canonicalShop || '',
       price: extra.price ?? 200,
       deliveryCost: extra.deliveryCost ?? null,
+      serviceFee: extra.serviceFee ?? null,
+      freeShippingThreshold: extra.freeShippingThreshold ?? null,
+      deliveryDaysMin: extra.deliveryDaysMin ?? null,
+      deliveryDaysMax: extra.deliveryDaysMax ?? null,
+      pickupAvailable: extra.pickupAvailable ?? false,
+      pickupFee: extra.pickupFee ?? null,
+      pickupDaysMin: extra.pickupDaysMin ?? null,
+      pickupDaysMax: extra.pickupDaysMax ?? null,
+      isVatZero: extra.isVatZero ?? false,
+      nativeUnitPrice: extra.nativeUnitPrice ?? null,
       category: extra.category || '',
       rating: extra.rating !== undefined ? extra.rating : 4.5,
+      reviews: extra.reviews !== undefined ? extra.reviews : '',
       inStock: extra.inStock ?? true,
       isSponsored: extra.isSponsored ?? false,
       isUsed: extra.isUsed ?? false,
@@ -529,6 +563,312 @@ export function runAllTests() {
     assert(v1.includes('kingston 16 gb ddr5'), `Expected split variant in ${JSON.stringify(v1)}`);
     const v2 = generateQueryVariants('rtx 4070');
     assert(v2.includes('rtx4070'), `Expected joined variant in ${JSON.stringify(v2)}`);
+  });
+
+  test('v1.4.0 shopNormalizer: aliases, slugs, /out.php guard & v4 shop hygiene', () => {
+    assert(canonicalShop('kSenukai.lv ') === 'ksenukai.lv', 'kSenukai.lv -> ksenukai.lv');
+    assert(canonicalShop('k-senukai.lv') === 'ksenukai.lv', 'k-senukai.lv -> ksenukai.lv');
+    assert(canonicalShop('ksenukai.lv') === 'ksenukai.lv', 'ksenukai.lv -> ksenukai.lv');
+    assert(canonicalShop('RD Electronics') === 'rdveikals.lv', 'RD Electronics -> rdveikals.lv');
+    assert(canonicalShop('rde.lv') === 'rdveikals.lv', 'rde.lv -> rdveikals.lv');
+    assert(canonicalShop('rdveikals.lv') === 'rdveikals.lv', 'rdveikals.lv -> rdveikals.lv');
+    assert(
+      canonicalShop('K Senukai', 'https://www.salidzini.lv/veikals/k-senukai.lv') === 'ksenukai.lv',
+      'Salidzini /veikals/ slug must normalize to ksenukai.lv'
+    );
+    assert(
+      canonicalShop('RD', 'https://www.kurpirkt.lv/veikals.php?shop=RD+Electronics') === 'rdveikals.lv',
+      'KurPirkt ?shop= slug must normalize to rdveikals.lv'
+    );
+    assert(
+      canonicalShop('Dateks.lv', 'https://www.kurpirkt.lv/out.php?pid=12345&shop=fake.lv') === 'dateks.lv',
+      '/out.php redirect URL must be ignored in favor of shop name'
+    );
+
+    // Shop hygiene invariants
+    assert(!DEFAULT_SETTINGS.blacklistedShops.includes('anete.lv'), 'Default blacklist must NOT pre-ban anete.lv');
+    assert(!TRUSTED_LV_SHOPS.includes('elkor.lv'), 'TRUSTED_LV_SHOPS must exclude elkor.lv');
+    assert(!TRUSTED_LV_SHOPS.includes('cenuklubs.lv'), 'TRUSTED_LV_SHOPS must exclude cenuklubs.lv');
+    assert(!TRUSTED_LV_SHOPS.includes('ff.lv'), 'TRUSTED_LV_SHOPS must exclude ff.lv');
+    const v4Migrated = mergeSettings({
+      rulesVersion: 3,
+      trustedShops: ['dateks.lv', 'elkor.lv', 'cenuklubs.lv', '1a.lv', '220.lv', 'ksenukai.lv'],
+    });
+    assert(
+      v4Migrated.trustedShops.includes('dateks.lv') &&
+        !v4Migrated.trustedShops.includes('elkor.lv') &&
+        !v4Migrated.trustedShops.includes('1a.lv') &&
+        !v4Migrated.trustedShops.includes('220.lv'),
+      `v4 migration must clean dead/marketplace shops from trustedShops, got ${JSON.stringify(v4Migrated.trustedShops)}`
+    );
+  });
+
+  test('v1.4.0 ptacMatcher & PTAC_SNAPSHOT: domain, Reģ.nr. & 90-day freshness decay', () => {
+    assert(/^\d{4}-\d{2}-\d{2}$/.test(PTAC_SNAPSHOT.snapshotDate), `Invalid snapshotDate: ${PTAC_SNAPSHOT.snapshotDate}`);
+    const snapTs = Date.parse(`${PTAC_SNAPSHOT.snapshotDate}T00:00:00Z`);
+    const freshNow = snapTs + 10 * 86400000;
+    const staleNow = snapTs + 95 * 86400000;
+
+    // Level 1b: Suspicious domain match
+    const susp = matchPtacShop('maxtrade.lv', '', null, freshNow);
+    assert(susp && susp.kind === 'suspicious' && susp.isStaleSnapshot === false, 'maxtrade.lv should match suspicious list freshly');
+    assert(susp.badgeLabel === 'Уведомление PTAC', `Unexpected badgeLabel: ${susp.badgeLabel}`);
+
+    // Level 1a: Direct blacklist domain match
+    const blDom = matchPtacShop('vienmer.lv', '', null, freshNow);
+    assert(blDom && blDom.kind === 'blacklist' && blDom.regNr === '40103535607', 'vienmer.lv should match blacklistByDomain');
+
+    // Level 2: Legal entity Reģ.nr. match
+    const blReg = matchPtacShop('unknown-shop.lv', '', '40003044399', freshNow);
+    assert(blReg && blReg.kind === 'blacklist' && blReg.badgeLabel === 'Реестр PTAC', 'Reģ.nr. 40003044399 must match Melnais saraksts');
+    assert(/HEMAT/i.test(blReg.legalName || ''), `Expected HEMAT legalName, got ${blReg.legalName}`);
+
+    // 90-day staleness decay
+    const staleMatch = matchPtacShop('maxtrade.lv', '', null, staleNow);
+    assert(staleMatch && staleMatch.isStaleSnapshot === true, 'Snapshot > 90 days old must set isStaleSnapshot=true');
+    assert(/90 дней/.test(staleMatch.summaryRu), 'Stale summaryRu should include 90-day warning');
+
+    // Clean shop returns null
+    assert(matchPtacShop('dateks.lv', '', '40003999123', freshNow) === null, 'Clean shop must return null');
+  });
+
+  test('v1.4.0 extractShopLegalInfo: extracts SIA + Reģ.nr., rejects IBAN/phone/postal/reviews', () => {
+    const html = `<!doctype html><html><body>
+      <main>
+        <h1>Veikals DemoShop.lv</h1>
+        <div class="shop-info">
+          <p>Uzņēmums: SIA "Demo Electronics LV"</p>
+          <p>Adrese: Brīvības iela 10, Rīga, LV-1010</p>
+          <p>Tālr.: +371 29123456</p>
+          <p>Konts: LV80HABA0551040003044399</p>
+          <p>Reģistrācijas Nr.: 40103987654</p>
+        </div>
+        <div id="reviews" class="shop-reviews">
+          <p>Atsauksme: piesargieties, SIA "Fake Review" Reģ.nr. 40003044399!</p>
+        </div>
+      </main>
+    </body></html>`;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const info = extractShopLegalInfo(doc);
+    assert(info.regNr === '40103987654', `Expected 40103987654, got ${info.regNr}`);
+    assert(info.legalName && info.legalName.includes('Demo Electronics LV'), `Unexpected legalName: ${info.legalName}`);
+
+    // Page where ONLY IBAN / phone / postal / review-section regNr appear must return null regNr!
+    const decoyHtml = `<!doctype html><html><body>
+      <div class="shop-info">
+        <p>Adrese: LV-1010</p>
+        <p>Tel: +371 40003044399</p>
+        <p>IBAN: LV80HABA0551012345678</p>
+      </div>
+      <section class="comments"><p>Reģ.nr. 40003044399</p></section>
+      <section class="atsauksmes"><p>Reģ.nr. 50003582081</p></section>
+    </body></html>`;
+    const decoyDoc = new DOMParser().parseFromString(decoyHtml, 'text/html');
+    const decoyInfo = extractShopLegalInfo(decoyDoc);
+    assert(decoyInfo.regNr === null, `Decoy IBAN/phone/comments must NOT extract regNr, got ${decoyInfo.regNr}`);
+  });
+
+  test('v1.4.0 Honest Pricing, freeShippingThreshold, pickupFee, parseDaysRange, PVN 0%, nativeUnitPrice & Bayesian rating', () => {
+    // parseShippingDetails threshold + deliveryCost
+    const ship = parseShippingDetails('Piegāde: 3.50€, bezmaksas virs 50€');
+    assert(ship.deliveryCost === 3.5 && ship.freeShippingThreshold === 50, `Unexpected shipping parse: ${JSON.stringify(ship)}`);
+
+    // getEffectivePrice zeroes courier delivery when price >= freeShippingThreshold
+    const overThresh = makeItem('RAM 60€', { price: 60, deliveryCost: 3.5, freeShippingThreshold: 50 });
+    const underThresh = makeItem('RAM 30€', { price: 30, deliveryCost: 3.5, freeShippingThreshold: 50 });
+    assert(getEffectivePrice(overThresh, true, 'courier') === 60, 'Price >= 50€ threshold must zero courier shipping');
+    assert(getEffectivePrice(underThresh, true, 'courier') === 33.5, 'Price < 50€ threshold must add 3.50€ shipping');
+
+    // pickupFee 0 vs null (unknown)
+    const pickupFree = makeItem('Pickup Free', { price: 100, pickupAvailable: true, pickupFee: 0 });
+    const pickupUnk = makeItem('Pickup Unknown', { price: 100, pickupAvailable: true, pickupFee: null });
+    assert(isDeliveryCostUnknown(pickupFree, true, 'pickup') === false, 'pickupFee=0 must NOT be unknown');
+    assert(isDeliveryCostUnknown(pickupUnk, true, 'pickup') === true, 'pickupFee=null MUST be unknown');
+
+    // parseDaysRange
+    const dRange = parseDaysRange('1-3d 3,50€');
+    assert(dRange.min === 1 && dRange.max === 3, `Expected 1-3d, got ${JSON.stringify(dRange)}`);
+    const dToday = parseDaysRange('Saņemšana šodien');
+    assert(dToday.min === 0 && dToday.max === 0, `Expected šodien=0..0, got ${JSON.stringify(dToday)}`);
+    const dTomorrow = parseDaysRange('Piegāde rīt');
+    assert(dTomorrow.min === 1 && dTomorrow.max === 1, `Expected rīt=1..1, got ${JSON.stringify(dTomorrow)}`);
+
+    // Salidzini parser: PVN 0%, nativeUnitPrice (€/kg), .fa-shop pickup, freeShippingThreshold
+    const salHtml = `<!doctype html><html><body><main>
+      <div class="search-stats"><div><span><b>1</b> prece</span></div></div>
+      <article>
+        <a class="shop" href="/veikals/dateks.lv"><strong>dateks.lv</strong><span class="rating-48">3.0K</span></a>
+        <a class="product" href="/click.php?itemid=88801">
+          <img class="main" src="https://static.salidzini.lv/img/coffee.webp">
+          <h2>Lavazza Oro 1kg</h2>
+          <span>Kafija</span>
+          <data>12,50 € <span>PVN 0%</span> <span class="unit-price">12,50 €/kg</span></data>
+          <div class="delivery">
+            <i class="fa-solid fa-truck" title="Piegāde: 3.50€, bezmaksas virs 50€"></i>1-3d 3,50€
+            <i class="fa-solid fa-shop" title="Saņemšana veikalā: 1d 0€"></i>1d 0€
+            <i class="fa-solid fa-box" title="Noliktavā: 10+"></i>10+
+          </div>
+        </a>
+      </article>
+    </main></body></html>`;
+    const sDoc = new DOMParser().parseFromString(salHtml, 'text/html');
+    const parsed = salidziniAdapter.parseDocument(sDoc, 'https://www.salidzini.lv/lavazza');
+    const it = parsed.items[0];
+    assert(it.price === 12.5, `Expected 12.5, got ${it.price}`);
+    assert(it.isVatZero === true, 'PVN 0% must set isVatZero=true');
+    assert(it.nativeUnitPrice && it.nativeUnitPrice.unit === 'kg' && it.nativeUnitPrice.value === 12.5, `nativeUnitPrice failed: ${JSON.stringify(it.nativeUnitPrice)}`);
+    assert(it.pickupAvailable === true && it.pickupFee === 0, `Pickup parse failed: avail=${it.pickupAvailable} fee=${it.pickupFee}`);
+    assert(it.freeShippingThreshold === 50 && it.deliveryDaysMin === 1 && it.deliveryDaysMax === 3, 'Threshold & days range failed');
+
+    // Unknown delivery tie-breaking: known 100€+0€ ranks BEFORE unknown 100€+?€
+    const knownZero = makeItem('Item Known', { id: 'kz', price: 100, deliveryCost: 0 });
+    const unknownDeliv = makeItem('Item Unknown', { id: 'uk', price: 100, deliveryCost: null });
+    const tieRes = applyPipeline([unknownDeliv, knownZero], {
+      includeDeliveryInPrice: true,
+      sortBy: 'price_asc',
+      blacklistedShops: [],
+    });
+    assert(tieRes.items[0].id === 'kz' && tieRes.items[0]._hasUnknownDelivery === false, 'Known 0€ shipping must rank before unknown ?€ on tie');
+    assert(tieRes.items[1].id === 'uk' && tieRes.items[1]._hasUnknownDelivery === true, 'Unknown delivery item must set _hasUnknownDelivery=true');
+
+    // Bayesian rating: 4.8★ (3000) > 5.0★ (2)
+    const bayHigh = computeBayesianRating(4.8, '3.0K');
+    const bayLow = computeBayesianRating(5.0, '2');
+    assert(bayHigh > bayLow, `Bayesian 4.8★(3000)=${bayHigh.toFixed(3)} must outrank 5.0★(2)=${bayLow.toFixed(3)}`);
+  });
+
+  test('v1.4.0 New query operators (-pvn0, pvn0:no, pickup:yes, days<=2) & extractUpstreamQuery stripping', () => {
+    const vatItem = makeItem('SSD 1TB PVN0', { isVatZero: true, pickupAvailable: false, deliveryDaysMax: 5 });
+    const goodItem = makeItem('SSD 1TB Normal', { isVatZero: false, pickupAvailable: true, deliveryDaysMax: 2 });
+    const noDaysItem = makeItem('SSD 1TB Unknown Days', { isVatZero: false, pickupAvailable: false, deliveryDaysMax: null });
+
+    assert(!evaluateQuery(parseQuery('-pvn0'), vatItem), '-pvn0 must exclude PVN 0% item');
+    assert(evaluateQuery(parseQuery('-pvn0'), goodItem), '-pvn0 must keep standard VAT item');
+    assert(!evaluateQuery(parseQuery('pvn0:no'), vatItem), 'pvn0:no must exclude PVN 0% item');
+    assert(evaluateQuery(parseQuery('pvn0:yes'), vatItem), 'pvn0:yes must match PVN 0% item');
+    assert(evaluateQuery(parseQuery('pickup:yes'), goodItem), 'pickup:yes must match pickupAvailable=true');
+    assert(!evaluateQuery(parseQuery('pickup:yes'), vatItem), 'pickup:yes must exclude pickupAvailable=false');
+    assert(evaluateQuery(parseQuery('days<=2'), goodItem), 'days<=2 must match deliveryDaysMax=2');
+    assert(!evaluateQuery(parseQuery('days<=2'), vatItem), 'days<=2 must exclude deliveryDaysMax=5');
+    assert(!evaluateQuery(parseQuery('days<=2'), noDaysItem), 'days<=2 must exclude unknown deliveryDaysMax');
+
+    const upstream = extractUpstreamQuery('ssd 1tb -pvn0 pvn0:no pickup:yes days<=2');
+    assert(upstream === 'ssd 1tb', `All v1.4 operators must strip from upstream query, got "${upstream}"`);
+  });
+
+  test('v1.4.0 parseRetryAfterMs, StagingBuffer Zero-CLS FSM & parseWithFallback (JSON-LD, Microdata, Canary)', () => {
+    // parseRetryAfterMs
+    assert(parseRetryAfterMs('15') === 15000, '15s -> 15000ms');
+    assert(parseRetryAfterMs('0') === 1000, 'Clamped min 1000ms');
+    assert(parseRetryAfterMs('9999') === 120000, 'Clamped max 120000ms');
+    assert(parseRetryAfterMs('not-a-date') === null, 'Garbage returns null');
+    const futureDate = new Date(Date.now() + 25000).toUTCString();
+    const parsedDateMs = parseRetryAfterMs(futureDate);
+    assert(parsedDateMs != null && parsedDateMs >= 15000 && parsedDateMs <= 30000, `HTTP-date parse failed: ${parsedDateMs}`);
+
+    // StagingBuffer Zero-CLS FSM
+    const buf = new StagingBuffer({ committedCount: 2 });
+    const committed = [makeItem('Item A', { id: 'a', price: 200 }), makeItem('Item B', { id: 'b', price: 250 })];
+    const cheaper = [makeItem('Item Cheap', { id: 'c', price: 150 })];
+    assert(
+      buf.shouldAutoMerge({ incomingItems: cheaper, committedItems: committed, sortBy: 'price_asc', scrollY: 300, zoomOpen: false, pageNum: 3 }) === false,
+      'Must NOT auto-merge when scrollY > 140'
+    );
+    assert(
+      buf.shouldAutoMerge({ incomingItems: cheaper, committedItems: committed, sortBy: 'price_asc', scrollY: 0, zoomOpen: true, pageNum: 1 }) === false,
+      'Must NOT auto-merge when hover-zoom/lightbox is open'
+    );
+    buf.markInteraction();
+    assert(
+      buf.shouldAutoMerge({ incomingItems: cheaper, committedItems: committed, sortBy: 'price_asc', scrollY: 0, zoomOpen: false, pageNum: 1 }) === false,
+      'Must NOT auto-merge immediately after user interaction'
+    );
+    assert(buf.stage(cheaper, 'primary') === 1 && buf.stage(cheaper, 'primary') === 0, 'stage() must deduplicate by id');
+    const sum = buf.getSummary(200);
+    assert(sum.count === 1 && sum.cheaperBy === 50, `Expected count=1 cheaperBy=50, got ${JSON.stringify(sum)}`);
+    const flushed = buf.flush();
+    assert(flushed.length === 1 && buf.state === 'IDLE' && buf.getSummary(200).count === 0, 'flush() must return items and reset buffer');
+
+    // parseWithFallback — Tier 2 JSON-LD
+    const jsonLdHtml = `<!doctype html><html><body>
+      <form id="search_form"><input id="q" value="monitor"></form>
+      <div>299,00 € 310,00 € 320,00 € 330,00 € 340,00 €</div>
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'ItemList',
+        itemListElement: [
+          { '@type': 'Product', name: 'LG UltraGear 27"', offers: { '@type': 'Offer', price: '299.00', url: '/p/1', seller: { name: 'dateks.lv' } } },
+        ],
+      })}</script>
+    </body></html>`;
+    const ldRes = parseWithFallback(salidziniAdapter, new DOMParser().parseFromString(jsonLdHtml, 'text/html'), 'https://www.salidzini.lv/cena?q=monitor');
+    assert(ldRes.parserTier === 'jsonld' && ldRes.canaryTriggered === false && ldRes.items.length === 1, `JSON-LD fallback failed: ${ldRes.parserTier}`);
+
+    // parseWithFallback — Tier 3 Schema.org Microdata
+    const microHtml = `<!doctype html><html><body>
+      <form id="search_form"><input id="q" value="keyboard"></form>
+      <div>89,00 € 95,00 € 99,00 € 105,00 € 110,00 €</div>
+      <div itemscope itemtype="https://schema.org/Product">
+        <span itemprop="name">Keychron K2 Pro</span>
+        <div itemprop="offers" itemscope itemtype="https://schema.org/Offer">
+          <span itemprop="price" content="89.00">89,00 €</span>
+          <span itemprop="seller">dateks.lv</span>
+          <a itemprop="url" href="/p/k2">Buy</a>
+        </div>
+      </div>
+    </body></html>`;
+    const microRes = parseWithFallback(salidziniAdapter, new DOMParser().parseFromString(microHtml, 'text/html'), 'https://www.salidzini.lv/cena?q=keyboard');
+    assert(microRes.parserTier === 'microdata' && microRes.canaryTriggered === false && microRes.items.length === 1, `Microdata fallback failed: ${microRes.parserTier}`);
+
+    // parseWithFallback — Fail-Open Canary when layout completely changes
+    const brokenHtml = `<!doctype html><html><body>
+      <form id="search_form"><input id="q" value="laptop"></form>
+      <p>999,00 € · 1099,00 € · 1199,00 € · 1299,00 € · 1399,00 €</p>
+    </body></html>`;
+    const canaryRes = parseWithFallback(salidziniAdapter, new DOMParser().parseFromString(brokenHtml, 'text/html'), 'https://www.salidzini.lv/cena?q=laptop');
+    assert(canaryRes.parserTier === 'canary_fail_open' && canaryRes.canaryTriggered === true, `Canary should trigger fail-open, got ${canaryRes.parserTier}`);
+  });
+
+  test('v1.4.0 Audit regression guards: KurPirkt onlyPickup isolation, pinnedItem honest-price fields & clearHostCooldown', () => {
+    // P0-2: KurPirkt has supportsPickup=false, so cross-site onlyPickup=true must NOT wipe KurPirkt results
+    assert(salidziniAdapter.supportsPickup === true && kurpirktAdapter.supportsPickup === false, 'Adapters must declare supportsPickup capability');
+    const kpItems = [makeItem('KurPirkt Phone', { id: 'kp1', source: 'kurpirkt', price: 499, pickupAvailable: false, deliveryCost: 3.5 })];
+    const kpPipe = applyPipeline(kpItems, {
+      siteSupportsPickup: false,
+      onlyPickup: true,
+      deliveryMode: 'pickup',
+      includeDeliveryInPrice: true,
+      blacklistedShops: [],
+    });
+    assert(kpPipe.items.length === 1 && kpPipe.items[0]._effPrice === 502.5, `KurPirkt must ignore cross-site onlyPickup & pickup deliveryMode: len=${kpPipe.items.length}`);
+
+    // P1-1: sanitizePinnedItems preserves freeShippingThreshold, pickupAvailable, pickupFee
+    const mig = mergeSettings({
+      pinnedItems: [
+        {
+          id: 'pin1',
+          title: 'Test SSD',
+          shop: 'dateks.lv',
+          price: 249,
+          deliveryCost: 3.5,
+          serviceFee: 2.99,
+          freeShippingThreshold: 50,
+          pickupAvailable: true,
+          pickupFee: 0,
+        },
+      ],
+    });
+    const p0 = mig.pinnedItems[0];
+    assert(
+      p0.freeShippingThreshold === 50 && p0.pickupAvailable === true && p0.pickupFee === 0,
+      `Pinned item dropped honest-price fields: ${JSON.stringify(p0)}`
+    );
+    assert(getEffectivePrice(p0, true, 'courier') === 251.99, 'Pinned courier threshold should zero shipping while keeping serviceFee');
+    assert(getEffectivePrice(p0, true, 'pickup') === 251.99, 'Pinned pickup fee 0 should zero shipping while keeping serviceFee');
+
+    // P0-1: clearHostCooldown resets host cooldown immediately
+    clearHostCooldown('www.salidzini.lv');
+    assert(getGateStatus('www.salidzini.lv').cooldownUntilTs === 0, 'clearHostCooldown must zero cooldownUntilTs');
   });
 
   const passed = results.filter((r) => r.pass).length;

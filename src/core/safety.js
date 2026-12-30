@@ -108,18 +108,48 @@ export function hasBlockingConsentOverlay(doc) {
   return false;
 }
 
+const MIN_RETRY_AFTER_MS = 1000;
+const MAX_RETRY_AFTER_MS = 120000;
+
+export function parseRetryAfterMs(headerVal) {
+  if (headerVal == null) return null;
+  const raw = String(headerVal).trim();
+  if (!raw) return null;
+
+  // RFC 9110 delta-seconds (e.g. "12" or "1.5")
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw);
+    if (!Number.isFinite(secs)) return null;
+    const ms = Math.round(secs * 1000);
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, ms));
+  }
+
+  // RFC 9110 HTTP-date (must contain letters so negative numbers like "-5" are rejected)
+  if (/[a-z]/i.test(raw)) {
+    const targetTs = Date.parse(raw);
+    if (Number.isFinite(targetTs)) {
+      const deltaMs = Math.round(targetTs - Date.now());
+      return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, deltaMs));
+    }
+  }
+
+  return null;
+}
+
 export function classifyResponseError(res, doc) {
   let hasCfMitigated = false;
   let status = 0;
+  let retryAfterMs = null;
   if (res) {
     const mitigated = res.headers?.get?.('cf-mitigated') || '';
     hasCfMitigated = /challenge/i.test(mitigated);
     status = Number(res.status || 0);
+    retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
   }
   const hasChallengeDom = isChallengeDocument(doc);
   const isChallenge = hasCfMitigated || status === 403 || hasChallengeDom;
   const isRateLimit = !isChallenge && (status === 429 || status === 503);
-  return { isChallenge, isRateLimit };
+  return { isChallenge, isRateLimit, retryAfterMs };
 }
 
 export function isChallengeResponse(res, doc) {

@@ -4,7 +4,7 @@ Hardened zero-dependency multi-target builder for LV Price Pro.
 Produces:
   1. dist/chromium/            (+ dist/lv-price-pro-chromium.zip)  Chrome, Edge, Brave, Android Kiwi/Edge
   2. dist/firefox/             (+ dist/lv-price-pro-firefox.xpi)   Firefox Desktop & Firefox Android
-  3. dist/userscript/lv-price-pro.user.js                          Safari iOS (Userscripts) / Tampermonkey / Violentmonkey
+  3. dist/userscript/lv-price-pro.user.js (+ .meta.js)             Safari iOS (Userscripts) / Tampermonkey / Violentmonkey
   4. dist/lv-price-pro-source.zip                                  Clean AMO source submission archive
 """
 
@@ -19,21 +19,35 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
+EXTENSION_NAME = "LV Price Pro — Smart Filter for Salidzini.lv & KurPirkt.lv"
 # Chrome Web Store enforces a strict 132-char limit on manifest.json "description"
 EXTENSION_DESCRIPTION = (
-    "Современный UI, ЧС спам-магазинов, Google-операторы поиска, hover-zoom и "
+    "Удобный UI, Google-операторы поиска, честная цена с доставкой, PTAC и "
     "гистограмма цен для salidzini.lv и kurpirkt.lv."
 )
 assert len(EXTENSION_DESCRIPTION) <= 132, f"Description too long ({len(EXTENSION_DESCRIPTION)} > 132)"
 
+MATCH_URLS = [
+    "https://www.salidzini.lv/*",
+    "https://salidzini.lv/*",
+    "https://www.kurpirkt.lv/*",
+    "https://kurpirkt.lv/*",
+]
+
+FIREFOX_UPDATE_URL = "https://raw.githubusercontent.com/ainodalok/lv-price-pro/main/updates.json"
+USERSCRIPT_META_URL = "https://github.com/ainodalok/lv-price-pro/releases/latest/download/lv-price-pro.meta.js"
+USERSCRIPT_DOWNLOAD_URL = "https://github.com/ainodalok/lv-price-pro/releases/latest/download/lv-price-pro.user.js"
+
 USERSCRIPT_HEADER = f"""// ==UserScript==
-// @name         LV Price Pro — Salidzini & KurPirkt Redesign
+// @name         {EXTENSION_NAME}
 // @namespace    https://github.com/ainodalok/lv-price-pro
 // @version      {VERSION}
-// @description  Modern UI, shop blacklist, Google-style search operators, punctuation-aware search, multi-page loader, price histogram & hover-zoom for salidzini.lv and kurpirkt.lv.
+// @description  Smart filter, custom shop hiding, Google-style search operators, honest price with delivery, PTAC checks, price histogram & hover-zoom for salidzini.lv and kurpirkt.lv.
 // @author       ainodalok
+// @updateURL    {USERSCRIPT_META_URL}
+// @downloadURL  {USERSCRIPT_DOWNLOAD_URL}
 // @match        https://www.salidzini.lv/*
 // @match        https://salidzini.lv/*
 // @match        https://www.kurpirkt.lv/*
@@ -44,7 +58,7 @@ USERSCRIPT_HEADER = f"""// ==UserScript==
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_removeValueChangeListener
-// @run-at       document-end
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
 """
@@ -775,6 +789,10 @@ def bundle_entry(entry_rel: str, base_dir: Path = SRC, virtual_modules: dict[str
     return "\n".join(parts) + "\n"
 
 
+def bundle_boot() -> str:
+    return bundle_entry("boot.js", base_dir=SRC)
+
+
 def bundle_app() -> str:
     styles_css = (SRC / "ui" / "styles.css").read_text(encoding="utf-8")
     return bundle_entry(
@@ -793,7 +811,7 @@ def base_manifest(is_firefox: bool) -> dict:
     # and popup toggles open tabs live via storage.onChanged!
     manifest = {
         "manifest_version": 3,
-        "name": "LV Price Pro — Salidzini & KurPirkt Redesign",
+        "name": EXTENSION_NAME,
         "short_name": "LV Price Pro",
         "version": VERSION,
         "description": EXTENSION_DESCRIPTION,
@@ -814,15 +832,15 @@ def base_manifest(is_firefox: bool) -> dict:
         },
         "content_scripts": [
             {
-                "matches": [
-                    "https://www.salidzini.lv/*",
-                    "https://salidzini.lv/*",
-                    "https://www.kurpirkt.lv/*",
-                    "https://kurpirkt.lv/*",
-                ],
+                "matches": list(MATCH_URLS),
+                "js": ["boot.js"],
+                "run_at": "document_start",
+            },
+            {
+                "matches": list(MATCH_URLS),
                 "js": ["content.js"],
                 "run_at": "document_end",
-            }
+            },
         ],
     }
 
@@ -831,6 +849,7 @@ def base_manifest(is_firefox: bool) -> dict:
             "gecko": {
                 "id": "lv-price-pro@local.extension",
                 "strict_min_version": "140.0",
+                "update_url": FIREFOX_UPDATE_URL,
                 "data_collection_permissions": {
                     "required": ["none"],
                 },
@@ -842,7 +861,15 @@ def base_manifest(is_firefox: bool) -> dict:
     return manifest
 
 
-def write_extension_target(target_dir: Path, bundle_js: str, popup_js: str, popup_html: str, is_firefox: bool, archive_path: Path):
+def write_extension_target(
+    target_dir: Path,
+    boot_js: str,
+    bundle_js: str,
+    popup_js: str,
+    popup_html: str,
+    is_firefox: bool,
+    archive_path: Path,
+):
     if target_dir.exists():
         shutil.rmtree(target_dir)
     (target_dir / "icons").mkdir(parents=True, exist_ok=True)
@@ -853,6 +880,7 @@ def write_extension_target(target_dir: Path, bundle_js: str, popup_js: str, popu
 
     (target_dir / "popup" / "popup.html").write_text(popup_html, encoding="utf-8", newline="\n")
     (target_dir / "popup" / "popup.js").write_text(popup_js, encoding="utf-8", newline="\n")
+    (target_dir / "boot.js").write_text(boot_js, encoding="utf-8", newline="\n")
     (target_dir / "content.js").write_text(bundle_js, encoding="utf-8", newline="\n")
     (target_dir / "manifest.json").write_text(
         json.dumps(base_manifest(is_firefox), indent=2, ensure_ascii=False) + "\n",
@@ -870,12 +898,14 @@ def write_extension_target(target_dir: Path, bundle_js: str, popup_js: str, popu
 
 def build():
     DIST.mkdir(parents=True, exist_ok=True)
+    boot_js = bundle_boot()
     bundle_js = bundle_app()
     popup_js = bundle_popup()
     popup_html = (SRC / "popup" / "popup.html").read_text(encoding="utf-8").replace("{{VERSION}}", VERSION)
 
     write_extension_target(
         DIST / "chromium",
+        boot_js,
         bundle_js,
         popup_js,
         popup_html,
@@ -885,6 +915,7 @@ def build():
 
     write_extension_target(
         DIST / "firefox",
+        boot_js,
         bundle_js,
         popup_js,
         popup_html,
@@ -894,15 +925,16 @@ def build():
 
     us_dir = DIST / "userscript"
     us_dir.mkdir(parents=True, exist_ok=True)
+    (us_dir / "lv-price-pro.meta.js").write_text(USERSCRIPT_HEADER, encoding="utf-8", newline="\n")
     (us_dir / "lv-price-pro.user.js").write_text(
-        USERSCRIPT_HEADER + "\n" + bundle_js, encoding="utf-8", newline="\n"
+        USERSCRIPT_HEADER + "\n" + boot_js + "\n" + bundle_js, encoding="utf-8", newline="\n"
     )
 
     src_zip = DIST / "lv-price-pro-source.zip"
     if src_zip.exists():
         src_zip.unlink()
     with zipfile.ZipFile(src_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for top_file in ("build.py", "README.md", "LICENSE"):
+        for top_file in ("BUILD_AMO.md", "build.py", "README.md", "LICENSE", "scripts/sync_ptac.py"):
             fp = ROOT / top_file
             if fp.is_file():
                 write_zip_file(zf, fp, top_file)
@@ -911,10 +943,11 @@ def build():
                 write_zip_file(zf, f, f.relative_to(ROOT).as_posix())
 
     size_kb = len(bundle_js.encode("utf-8")) / 1024.0
-    print(f"Built LV Price Pro v{VERSION} successfully ({size_kb:.1f} KB content bundle):")
+    boot_kb = len(boot_js.encode("utf-8")) / 1024.0
+    print(f"Built LV Price Pro v{VERSION} successfully ({size_kb:.1f} KB content, {boot_kb:.1f} KB boot):")
     print(f"  - Chromium  : {DIST / 'chromium'} (+ lv-price-pro-chromium.zip)")
     print(f"  - Firefox   : {DIST / 'firefox'} (+ lv-price-pro-firefox.xpi)")
-    print(f"  - Userscript: {us_dir / 'lv-price-pro.user.js'}")
+    print(f"  - Userscript: {us_dir / 'lv-price-pro.user.js'} (+ lv-price-pro.meta.js)")
     print(f"  - AMO Source: {src_zip}")
 
 

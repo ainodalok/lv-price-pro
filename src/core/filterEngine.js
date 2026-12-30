@@ -8,9 +8,64 @@ import {
   ACCESSORY_CATEGORY_LEAVES,
   ACCESSORY_PREPOSITIONS,
   ACCESSORY_STOPWORDS,
+  HYBRID_MARKETPLACE_SHOPS,
 } from './constants.js';
+import { matchPtacShop } from './ptacMatcher.js';
 import { evaluateQuery, extractUpstreamQuery, parseQuery } from './queryParser.js';
+import { canonicalShop } from './shopNormalizer.js';
 import { buildSearchIndex, stripDiacritics } from './tokenizer.js';
+
+const HYBRID_MARKETPLACE_SET = new Set(
+  HYBRID_MARKETPLACE_SHOPS.map((s) => canonicalShop(s) || s.toLowerCase().trim()).filter(Boolean)
+);
+
+function getItemShopKey(item) {
+  if (item.canonicalShop) return item.canonicalShop;
+  const canon = canonicalShop(item.shop || '', item.shopUrl || '');
+  if (canon) {
+    item.canonicalShop = canon;
+    return canon;
+  }
+  return (item.shop || 'unknown').toLowerCase().trim() || 'unknown';
+}
+
+function normalizeShopSet(list) {
+  const out = new Set();
+  for (const raw of list || []) {
+    if (typeof raw !== 'string') continue;
+    const canon = canonicalShop(raw) || raw.toLowerCase().trim();
+    if (canon) out.add(canon);
+  }
+  return out;
+}
+
+function parseReviewCount(reviewsCount) {
+  if (typeof reviewsCount === 'number') {
+    return Number.isFinite(reviewsCount) && reviewsCount > 0 ? reviewsCount : 0;
+  }
+  if (typeof reviewsCount !== 'string') return 0;
+  const cleaned = reviewsCount.replace(/\u00a0/g, ' ').replace(/(\d)\s+(?=\d{3}\b)/g, '$1').trim();
+  if (!cleaned) return 0;
+  const m = cleaned.match(/(\d+(?:[.,]\d+)?)\s*([km])?/i);
+  if (!m) return 0;
+  let val = Number(m[1].replace(',', '.'));
+  if (!Number.isFinite(val) || val < 0) return 0;
+  const suffix = (m[2] || '').toLowerCase();
+  if (suffix === 'k') val *= 1000;
+  else if (suffix === 'm') val *= 1000000;
+  return val;
+}
+
+/**
+ * Bayesian damped shop rating: (R * v + 3.8 * 25) / (v + 25).
+ * Prevents 2-review 5.0★ shops from outranking 9.3K-review 4.8★ shops.
+ */
+export function computeBayesianRating(rating, reviewsCount) {
+  const R = Number(rating);
+  if (rating == null || !Number.isFinite(R) || R <= 0) return 0;
+  const v = parseReviewCount(reviewsCount);
+  return (R * v + 3.8 * 25) / (v + 25);
+}
 
 function compilePatterns(list) {
   return (list || [])
@@ -241,21 +296,49 @@ export function indexItem(item) {
     item._catLeafTokens = leaf
       ? new Set(leaf.replace(/[^a-zа-я0-9]+/g, ' ').trim().split(/\s+/).filter(Boolean))
       : null;
-    const shop = (item.shop || '').toLowerCase().trim();
+    const shopKey = getItemShopKey(item);
     // Preserve decimal dots in dedup key so "1.5m" != "15m"
     const titleKey = item._index.phraseText.replace(/[^a-z0-9а-я.]+/g, '');
     const priceKey = item.price != null ? Math.round(item.price * 100) : 'na';
-    item._dedupKey = `${shop}|${titleKey}|${priceKey}|${item.isUsed ? 1 : 0}`;
+    item._dedupKey = `${shopKey}|${titleKey}|${priceKey}|${item.isUsed ? 1 : 0}`;
   }
   return item;
 }
 
-export function getEffectivePrice(item, includeDelivery) {
+function resolveEffectiveShipping(item, deliveryMode = 'courier') {
+  if (deliveryMode === 'pickup' && item.pickupAvailable) {
+    if (item.pickupFee != null && Number.isFinite(item.pickupFee) && item.pickupFee >= 0) {
+      return item.pickupFee;
+    }
+    return null;
+  }
+  if (
+    item.freeShippingThreshold != null &&
+    Number.isFinite(item.freeShippingThreshold) &&
+    item.price != null &&
+    Number.isFinite(item.price) &&
+    item.price >= item.freeShippingThreshold
+  ) {
+    return 0;
+  }
+  if (item.deliveryCost != null && Number.isFinite(item.deliveryCost) && item.deliveryCost >= 0) {
+    return item.deliveryCost;
+  }
+  return null;
+}
+
+export function isDeliveryCostUnknown(item, includeDelivery, deliveryMode = 'courier') {
+  if (!includeDelivery) return false;
+  return resolveEffectiveShipping(item, deliveryMode) === null;
+}
+
+export function getEffectivePrice(item, includeDelivery, deliveryMode = 'courier') {
   if (item.price == null || !Number.isFinite(item.price)) return null;
   if (!includeDelivery) return item.price;
   let total = item.price;
-  if (item.deliveryCost != null && Number.isFinite(item.deliveryCost) && item.deliveryCost > 0) {
-    total += item.deliveryCost;
+  const shipping = resolveEffectiveShipping(item, deliveryMode);
+  if (shipping != null && shipping > 0) {
+    total += shipping;
   }
   if (item.serviceFee != null && Number.isFinite(item.serviceFee) && item.serviceFee > 0) {
     total += item.serviceFee;
@@ -363,6 +446,7 @@ export function applyPipeline(rawItems, state) {
     localQuery = '',
     baseQuery = '',
     siteSupportsRatings = true,
+    siteSupportsPickup = true,
     allowRegexInLocalQuery = true,
     hideSponsored = true,
     hideAccessories = false,
@@ -370,6 +454,11 @@ export function applyPipeline(rawItems, state) {
     deduplicate = true,
     maxPerShop = 0,
     includeDeliveryInPrice = false,
+    deliveryMode = 'courier',
+    hideVatZero = false,
+    onlyPickup = false,
+    hidePtacListed = false,
+    shopLegalMap = null,
     onlyTrustedShops = false,
     onlyInStock = false,
     minRating = 0,
@@ -390,13 +479,15 @@ export function applyPipeline(rawItems, state) {
 
   const effectiveMinRating = siteSupportsRatings ? minRating : 0;
   const effectiveSortBy = !siteSupportsRatings && sortBy === 'rating_desc' ? 'price_asc' : sortBy;
+  const effectiveOnlyPickup = siteSupportsPickup ? onlyPickup : false;
+  const effectiveDeliveryMode = siteSupportsPickup ? deliveryMode : 'courier';
 
   const parsedLocal = parseQuery(localQuery, { allowRegex: allowRegexInLocalQuery });
   const parsedBase = parseQuery(baseQuery, { allowRegex: false });
-  const blacklistSet = new Set(blacklistedShops.map((s) => s.toLowerCase()));
-  const trustedSet = new Set(trustedShops.map((s) => s.toLowerCase()));
-  const hiddenSet = new Set(sessionHiddenShops.map((s) => s.toLowerCase()));
-  const onlySet = new Set(sessionOnlyShops.map((s) => s.toLowerCase()));
+  const blacklistSet = normalizeShopSet(blacklistedShops);
+  const trustedSet = normalizeShopSet(trustedShops);
+  const hiddenSet = normalizeShopSet(sessionHiddenShops);
+  const onlySet = normalizeShopSet(sessionOnlyShops);
 
   // Always compile accessory rules ONCE per pipeline pass so live accessoryCount is available even when OFF
   const accessoryCtx = {
@@ -414,6 +505,12 @@ export function applyPipeline(rawItems, state) {
   let accessoryCount = 0;
   let accessoryHiddenCount = 0;
   let usedCount = 0;
+  let vatZeroCount = 0;
+  let vatZeroFilteredCount = 0;
+  let pickupCount = 0;
+  let pickupFilteredCount = 0;
+  let ptacMatchedCount = 0;
+  let ptacFilteredCount = 0;
   let stockFilteredCount = 0;
   let ratingFilteredCount = 0;
   let localQueryFilteredCount = 0;
@@ -424,11 +521,24 @@ export function applyPipeline(rawItems, state) {
   let loadedMinPrice = Infinity;
   let loadedMaxPrice = 0;
 
-  // Step 1: Index + filter ads, used, accessories, stock, rating, local operators
+  // Step 1: Index + annotate PTAC/marketplace/delivery + filter ads, used, accessories, vat0, pickup, ptac, stock, rating, local operators
   const preShopItems = [];
   for (const raw of rawItems) {
     const item = indexItem(raw);
-    const effPrice = getEffectivePrice(item, includeDeliveryInPrice);
+    const shopKey = getItemShopKey(item);
+    const legalInfo =
+      shopLegalMap instanceof Map
+        ? shopLegalMap.get(shopKey)
+        : shopLegalMap && typeof shopLegalMap === 'object'
+          ? shopLegalMap[shopKey]
+          : null;
+
+    item._ptacMatch = matchPtacShop(item.shop, item.shopUrl, legalInfo?.regNr || null);
+    item._isMarketplace = HYBRID_MARKETPLACE_SET.has(shopKey);
+    item._effectiveDelivery = includeDeliveryInPrice ? resolveEffectiveShipping(item, effectiveDeliveryMode) : null;
+    item._hasUnknownDelivery = isDeliveryCostUnknown(item, includeDeliveryInPrice, effectiveDeliveryMode);
+
+    const effPrice = getEffectivePrice(item, includeDeliveryInPrice, effectiveDeliveryMode);
 
     if (!item.isSponsored && effPrice != null && effPrice > 0) {
       if (effPrice < loadedMinPrice) loadedMinPrice = effPrice;
@@ -444,8 +554,14 @@ export function applyPipeline(rawItems, state) {
       continue;
     }
 
-    // Always count likely accessories across non-sponsored/non-used items even when hideAccessories === false
+    // Always count live facet totals across non-sponsored/non-used items even when toggles are OFF
     const isNonSponsoredNonUsed = !item.isSponsored && !item.isUsed;
+    if (isNonSponsoredNonUsed) {
+      if (item.isVatZero) vatZeroCount++;
+      if (item.pickupAvailable) pickupCount++;
+      if (item._ptacMatch) ptacMatchedCount++;
+    }
+
     const isAcc = (isNonSponsoredNonUsed || hideAccessories) && isLikelyAccessory(item, '', accessoryCtx);
     if (isAcc) {
       if (isNonSponsoredNonUsed) accessoryCount++;
@@ -453,6 +569,19 @@ export function applyPipeline(rawItems, state) {
         accessoryHiddenCount++;
         continue;
       }
+    }
+
+    if (hideVatZero && item.isVatZero) {
+      vatZeroFilteredCount++;
+      continue;
+    }
+    if (effectiveOnlyPickup && !item.pickupAvailable) {
+      pickupFilteredCount++;
+      continue;
+    }
+    if (hidePtacListed && item._ptacMatch) {
+      ptacFilteredCount++;
+      continue;
     }
 
     if (onlyInStock && !item.inStock) {
@@ -471,7 +600,7 @@ export function applyPipeline(rawItems, state) {
     preShopItems.push(item);
   }
 
-  // Step 2: Deduplicate exact same shop + full normalized title + price + used status
+  // Step 2: Deduplicate exact same canonical shop + full normalized title + price + used status
   // Prefer organic items over sponsored ads when deduplicating with hideSponsored === false
   let dedupedItems = preShopItems;
   let duplicatesRemoved = 0;
@@ -493,30 +622,37 @@ export function applyPipeline(rawItems, state) {
     dedupedItems = result;
   }
 
-  // Step 3: Collect shop counts (and keep any active sessionOnlyShops visible even at count 0!)
+  // Step 3: Collect canonical shop counts (and keep any active sessionOnlyShops visible even at count 0!)
   const shopMap = new Map();
   for (const item of dedupedItems) {
-    const shopKey = (item.shop || 'unknown').toLowerCase();
+    const shopKey = getItemShopKey(item);
     let entry = shopMap.get(shopKey);
     if (!entry) {
       entry = {
-        shop: item.shop || 'unknown',
+        shop: item.shop || shopKey,
         shopKey,
         count: 0,
         minPrice: Infinity,
         rating: item.rating ?? null,
+        reviews: item.reviews || '',
         isBlacklisted: blacklistSet.has(shopKey),
         isTrusted: trustedSet.has(shopKey),
+        isMarketplace: HYBRID_MARKETPLACE_SET.has(shopKey),
+        ptacMatch: item._ptacMatch || null,
         isSessionHidden: hiddenSet.has(shopKey),
         isSessionOnly: onlySet.has(shopKey),
       };
       shopMap.set(shopKey, entry);
     }
     entry.count++;
-    const eff = getEffectivePrice(item, includeDeliveryInPrice);
+    const eff = getEffectivePrice(item, includeDeliveryInPrice, effectiveDeliveryMode);
     if (eff != null && eff < entry.minPrice) entry.minPrice = eff;
     if (item.rating != null && (entry.rating == null || item.rating > entry.rating)) {
       entry.rating = item.rating;
+      entry.reviews = item.reviews || entry.reviews;
+    }
+    if (!entry.ptacMatch && item._ptacMatch) {
+      entry.ptacMatch = item._ptacMatch;
     }
   }
   for (const selectedKey of onlySet) {
@@ -527,8 +663,11 @@ export function applyPipeline(rawItems, state) {
         count: 0,
         minPrice: Infinity,
         rating: null,
+        reviews: '',
         isBlacklisted: blacklistSet.has(selectedKey),
         isTrusted: trustedSet.has(selectedKey),
+        isMarketplace: HYBRID_MARKETPLACE_SET.has(selectedKey),
+        ptacMatch: matchPtacShop(selectedKey),
         isSessionHidden: hiddenSet.has(selectedKey),
         isSessionOnly: true,
       });
@@ -538,7 +677,7 @@ export function applyPipeline(rawItems, state) {
   // Step 4: Apply shop filters
   const postShopItems = [];
   for (const item of dedupedItems) {
-    const shopKey = (item.shop || 'unknown').toLowerCase();
+    const shopKey = getItemShopKey(item);
     if (blacklistSet.has(shopKey)) {
       blacklistedCount++;
       continue;
@@ -559,12 +698,12 @@ export function applyPipeline(rawItems, state) {
   }
 
   // Step 5: Build price histogram BEFORE manual price slider filter
-  const histogram = buildPriceHistogram(postShopItems, includeDeliveryInPrice);
+  const histogram = buildPriceHistogram(postShopItems, includeDeliveryInPrice, effectiveDeliveryMode);
 
   // Step 6: Apply price range filter
   const pricedItems = [];
   for (const item of postShopItems) {
-    const eff = getEffectivePrice(item, includeDeliveryInPrice);
+    const eff = getEffectivePrice(item, includeDeliveryInPrice, effectiveDeliveryMode);
     if (priceMin != null && (eff == null || eff < priceMin)) {
       priceFilteredCount++;
       continue;
@@ -580,10 +719,10 @@ export function applyPipeline(rawItems, state) {
   const scoreLeaves = buildScoreLeaves(parsedLocal, parsedBase);
   for (const item of pricedItems) {
     item._score = computeRelevanceScore(item, scoreLeaves);
-    item._effPrice = getEffectivePrice(item, includeDeliveryInPrice);
+    item._effPrice = getEffectivePrice(item, includeDeliveryInPrice, effectiveDeliveryMode);
   }
 
-  pricedItems.sort((a, b) => compareItems(a, b, effectiveSortBy));
+  pricedItems.sort((a, b) => compareItems(a, b, effectiveSortBy, includeDeliveryInPrice));
 
   // Step 8: Optional max-per-shop collapsing — attach _shopExtras ONLY to the LAST shown card per shop!
   let finalItems = pricedItems;
@@ -592,7 +731,7 @@ export function applyPipeline(rawItems, state) {
     const perShop = new Map();
     const visible = [];
     for (const item of pricedItems) {
-      const shopKey = (item.shop || 'unknown').toLowerCase();
+      const shopKey = getItemShopKey(item);
       let bucket = perShop.get(shopKey);
       if (!bucket) {
         bucket = { shown: [], extras: [] };
@@ -629,6 +768,12 @@ export function applyPipeline(rawItems, state) {
       accessoryCount,
       accessoryHiddenCount,
       usedCount,
+      vatZeroCount,
+      vatZeroFilteredCount,
+      pickupCount,
+      pickupFilteredCount,
+      ptacMatchedCount,
+      ptacFilteredCount,
       stockFilteredCount,
       ratingFilteredCount,
       localQueryFilteredCount,
@@ -770,22 +915,32 @@ function computeRelevanceScore(item, scoreLeaves) {
   return score;
 }
 
-function compareItems(a, b, sortBy) {
+function compareItems(a, b, sortBy, includeDeliveryInPrice = false) {
   const pa = a._effPrice ?? Infinity;
   const pb = b._effPrice ?? Infinity;
   switch (sortBy) {
-    case 'price_asc':
-      return pa - pb || (b._score || 0) - (a._score || 0);
+    case 'price_asc': {
+      const diff = pa === pb ? 0 : pa - pb;
+      if (includeDeliveryInPrice && Number.isFinite(pa) && Number.isFinite(pb) && Math.abs(diff) <= 0.01) {
+        const ukA = a._hasUnknownDelivery ? 1 : 0;
+        const ukB = b._hasUnknownDelivery ? 1 : 0;
+        if (ukA !== ukB) return ukA - ukB;
+      }
+      return diff || (b._score || 0) - (a._score || 0);
+    }
     case 'price_desc':
       return (b._effPrice ?? -1) - (a._effPrice ?? -1) || (b._score || 0) - (a._score || 0);
     case 'relevance':
-      return (b._score || 0) - (a._score || 0) || pa - pb;
-    case 'rating_desc':
-      return (b.rating ?? -1) - (a.rating ?? -1) || pa - pb;
+      return (b._score || 0) - (a._score || 0) || (pa === pb ? 0 : pa - pb);
+    case 'rating_desc': {
+      const ba = computeBayesianRating(a.rating, a.reviews);
+      const bb = computeBayesianRating(b.rating, b.reviews);
+      return bb - ba || (b.rating ?? -1) - (a.rating ?? -1) || (pa === pb ? 0 : pa - pb);
+    }
     case 'shop_asc':
-      return (a.shop || '').localeCompare(b.shop || '') || pa - pb;
+      return (a.shop || '').localeCompare(b.shop || '') || (pa === pb ? 0 : pa - pb);
     default:
-      return pa - pb;
+      return pa === pb ? 0 : pa - pb;
   }
 }
 
@@ -793,9 +948,9 @@ function compareItems(a, b, sortBy) {
  * Build a 20-bucket price distribution histogram (or single bucket when min === max)
  * + accurate even/odd median + outlier floor detection.
  */
-export function buildPriceHistogram(items, includeDelivery) {
+export function buildPriceHistogram(items, includeDelivery, deliveryMode = 'courier') {
   const prices = items
-    .map((it) => getEffectivePrice(it, includeDelivery))
+    .map((it) => getEffectivePrice(it, includeDelivery, deliveryMode))
     .filter((p) => p != null && Number.isFinite(p) && p > 0)
     .sort((a, b) => a - b);
 

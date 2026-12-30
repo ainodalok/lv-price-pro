@@ -1,28 +1,14 @@
 // Hardened polite multi-page same-origin HTML loader + smart query variant expander
-// - Zero null-deref on abort(), zero zombie parallel loops during sleep()
-// - Monotonic requestId ownership prevents stale responses or finally-blocks from clobbering active fetches
-// - Immediately halts and reports on Cloudflare / CAPTCHA / 403 / 429 / 503
+// - Routed through Polite Fetch Gate v2 (cross-tab lock, EWMA latency pacing, AWS Full Jitter, Tier-2 IDB cache)
+// - Zero null-deref on abort(), monotonic requestId ownership prevents stale clobbering
+// - Immediately halts and reports on Cloudflare / CAPTCHA / 403 / 429 / 503 with retryAfterMs
 
+import { parseWithFallback } from '../adapters/fallbackParser.js';
+import { canonicalCacheKey, runGatedFetch } from './fetchGate.js';
 import { classifyResponseError } from './safety.js';
 import { generateQueryVariants } from './tokenizer.js';
 
-function abortableSleep(ms, signal) {
-  return new Promise((resolve) => {
-    if (signal?.aborted) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
+const DEFAULT_CACHE_TTL_MS = 20 * 60 * 1000;
 
 export class PageLoader {
   constructor(adapter, baseUrlObj) {
@@ -72,7 +58,7 @@ export class PageLoader {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
 
-    const { isChallenge, isRateLimit } = classifyResponseError(res, doc);
+    const { isChallenge, isRateLimit, retryAfterMs } = classifyResponseError(res, doc);
 
     if (isChallenge) {
       const xfo = (res.headers?.get?.('x-frame-options') || '').toLowerCase();
@@ -84,6 +70,7 @@ export class PageLoader {
       err.frameBlocked = frameBlocked;
       err.status = res.status;
       err.url = res.url || url;
+      err.retryAfterMs = retryAfterMs;
       throw err;
     }
 
@@ -94,6 +81,7 @@ export class PageLoader {
       err.frameBlocked = false;
       err.status = res.status;
       err.url = res.url || url;
+      err.retryAfterMs = retryAfterMs;
       throw err;
     }
 
@@ -104,16 +92,45 @@ export class PageLoader {
       err.frameBlocked = false;
       err.status = res.status;
       err.url = res.url || url;
+      err.retryAfterMs = retryAfterMs;
       throw err;
     }
 
     return { doc, finalUrl: res.url || url };
   }
 
+  async _fetchParsedGated(url, signal, { isUserInitiated = false, forceRefresh = false, ttlMs = DEFAULT_CACHE_TTL_MS } = {}) {
+    let hostKey = this.baseUrlObj.hostname.toLowerCase();
+    try {
+      hostKey = new URL(url, this.baseUrlObj.origin).hostname.toLowerCase();
+    } catch {
+      // keep baseUrlObj hostname
+    }
+    const cacheKey = canonicalCacheKey(url);
+    const { fromCache, data } = await runGatedFetch({
+      hostKey,
+      cacheKey,
+      ttlMs,
+      signal,
+      isUserInitiated,
+      forceRefresh,
+      fetchFn: async (sig) => {
+        const { doc, finalUrl } = await this.fetchHtml(url, sig);
+        const parsed = parseWithFallback(this.adapter, doc, finalUrl);
+        return { parsed, finalUrl };
+      },
+    });
+    return {
+      parsed: data?.parsed || null,
+      finalUrl: data?.finalUrl || url,
+      fromCache,
+    };
+  }
+
   /**
    * Fetch a single URL safely without mutating `loadedPages` or `baseUrlObj` (used by atomic server jumps).
    */
-  async fetchSingleUrl(url, onProgress, onError) {
+  async fetchSingleUrl(url, onProgress, onError, options = {}) {
     this.abort();
     const ctrl = new AbortController();
     const myReqId = ++this.requestId;
@@ -123,11 +140,14 @@ export class PageLoader {
 
     try {
       onProgress?.({ current: 0, total: 1, pageNum: 1, status: 'Загрузка с сервера...' });
-      const { doc, finalUrl } = await this.fetchHtml(url, ctrl.signal);
+      const { parsed, finalUrl } = await this._fetchParsedGated(url, ctrl.signal, {
+        isUserInitiated: options.isUserInitiated ?? true,
+        forceRefresh: Boolean(options.forceRefresh),
+        ttlMs: options.ttlMs ?? DEFAULT_CACHE_TTL_MS,
+      });
       if (ctrl.signal.aborted || this.requestId !== myReqId) {
         return { parsed: null, finalUrl: url, aborted: true, stoppedByError: false };
       }
-      const parsed = this.adapter.parseDocument(doc, finalUrl);
       onProgress?.({ current: 1, total: 1, pageNum: 1, status: 'Загружено' });
       return { parsed, finalUrl, aborted: false, stoppedByError: false };
     } catch (err) {
@@ -140,6 +160,7 @@ export class PageLoader {
         frameBlocked: Boolean(err?.frameBlocked),
         isPageCap: false,
         status: err?.status || null,
+        retryAfterMs: err?.retryAfterMs ?? null,
         pageNum: 1,
         url: err?.url || url,
         message: String(err?.message || err),
@@ -155,7 +176,7 @@ export class PageLoader {
   }
 
   /**
-   * Fetch a range of upstream pages sequentially with polite 320ms delay.
+   * Fetch a range of upstream pages sequentially via Polite Fetch Gate v2.
    * Immediately halts on abort, challenge, rate-limit, or empty server page cap.
    */
   async loadPages(pageNumbers, onPageData, onProgress, onError, options = {}) {
@@ -174,6 +195,9 @@ export class PageLoader {
     let reachedEnd = false;
     let aborted = false;
     let remainingPages = [];
+    const isUserInitiated = Boolean(options.isUserInitiated ?? options.userInitiated);
+    const forceRefresh = Boolean(options.forceRefresh);
+    const ttlMs = options.ttlMs ?? DEFAULT_CACHE_TTL_MS;
 
     try {
       for (let i = 0; i < toFetch.length; i++) {
@@ -187,15 +211,18 @@ export class PageLoader {
         onProgress?.({ current: done, total: toFetch.length, pageNum, status: `Загрузка стр. ${pageNum}...` });
 
         try {
-          const { doc, finalUrl } = await this.fetchHtml(url, ctrl.signal);
+          const { parsed } = await this._fetchParsedGated(url, ctrl.signal, {
+            isUserInitiated,
+            forceRefresh,
+            ttlMs,
+          });
           if (ctrl.signal.aborted || this.requestId !== myReqId) {
             aborted = true;
             remainingPages = toFetch.slice(i);
             break;
           }
-          const parsed = this.adapter.parseDocument(doc, finalUrl);
 
-          const organicCount = (parsed.items || []).filter((it) => !it.isSponsored).length;
+          const organicCount = (parsed?.items || []).filter((it) => !it.isSponsored).length;
           if (pageNum > 1 && organicCount === 0) {
             reachedEnd = true;
             this.lastError = {
@@ -203,6 +230,7 @@ export class PageLoader {
               isRateLimit: false,
               frameBlocked: false,
               isPageCap: true,
+              retryAfterMs: null,
               pageNum,
               url,
               message: `Стр. ${pageNum} не вернула новых товаров (достигнут лимит выдачи сайта)`,
@@ -230,16 +258,13 @@ export class PageLoader {
             frameBlocked: Boolean(err?.frameBlocked),
             isPageCap: false,
             status: err?.status || null,
+            retryAfterMs: err?.retryAfterMs ?? null,
             pageNum,
             url: err?.url || url,
             message: String(err?.message || err),
           };
           onError?.(this.lastError);
           break;
-        }
-
-        if (done < toFetch.length && !ctrl.signal.aborted && this.requestId === myReqId) {
-          await abortableSleep(options.delayMs ?? 320, ctrl.signal);
         }
       }
     } finally {
@@ -256,7 +281,7 @@ export class PageLoader {
    * Fetch smart joined/split query variants (e.g., "rtx 4070" <-> "rtx4070", "8 gb" <-> "8gb"),
    * preserving active serverMinPrice (`cn=` / `p1=`).
    */
-  async loadQueryVariants(baseQuery, onVariantData, onProgress, onError, serverMinPrice = null) {
+  async loadQueryVariants(baseQuery, onVariantData, onProgress, onError, serverMinPrice = null, options = {}) {
     const allVariants = generateQueryVariants(baseQuery);
     const baseNorm = (baseQuery || '').trim().toLowerCase();
     const extras = allVariants.filter(
@@ -275,6 +300,9 @@ export class PageLoader {
     let stoppedByError = false;
     let aborted = false;
     const fetchedVariants = [];
+    const isUserInitiated = options.isUserInitiated ?? true;
+    const forceRefresh = Boolean(options.forceRefresh);
+    const ttlMs = options.ttlMs ?? DEFAULT_CACHE_TTL_MS;
 
     try {
       for (const variant of extras) {
@@ -285,12 +313,15 @@ export class PageLoader {
         const url = this.adapter.buildVariantSearchUrl(variant, this.baseUrlObj.origin, serverMinPrice);
         onProgress?.({ current: done, total: extras.length, status: `Добор варианта «${variant}»...` });
         try {
-          const { doc, finalUrl } = await this.fetchHtml(url, ctrl.signal);
+          const { parsed } = await this._fetchParsedGated(url, ctrl.signal, {
+            isUserInitiated,
+            forceRefresh,
+            ttlMs,
+          });
           if (ctrl.signal.aborted || this.requestId !== myReqId) {
             aborted = true;
             break;
           }
-          const parsed = this.adapter.parseDocument(doc, finalUrl);
           this.loadedVariants.add(variant.toLowerCase());
           fetchedVariants.push(variant);
           done++;
@@ -307,14 +338,12 @@ export class PageLoader {
             isRateLimit: Boolean(err?.isRateLimit),
             frameBlocked: Boolean(err?.frameBlocked),
             status: err?.status || null,
+            retryAfterMs: err?.retryAfterMs ?? null,
             url: err?.url || url,
             message: String(err?.message || err),
           };
           onError?.(this.lastError);
           break;
-        }
-        if (done < extras.length && !ctrl.signal.aborted && this.requestId === myReqId) {
-          await abortableSleep(360, ctrl.signal);
         }
       }
     } finally {

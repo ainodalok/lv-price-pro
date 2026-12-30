@@ -16,6 +16,8 @@ import {
   V3_REMOVED_BRANDS,
   V3_REMOVED_CATEGORIES,
   V3_REMOVED_STOPWORDS,
+  V4_REMOVED_TRUSTED,
+  VALID_DELIVERY_MODES,
   VALID_PER_PAGE,
   VALID_SORT_MODES,
   VALID_THEMES,
@@ -202,6 +204,8 @@ function sanitizePinnedItems(arr) {
     const price = Number(raw.price);
     const deliv = raw.deliveryCost == null ? null : Number(raw.deliveryCost);
     const svcFee = raw.serviceFee == null ? null : Number(raw.serviceFee);
+    const freeThresh = raw.freeShippingThreshold == null ? null : Number(raw.freeShippingThreshold);
+    const pFee = raw.pickupFee == null ? null : Number(raw.pickupFee);
     out.push({
       id,
       source: raw.source === 'kurpirkt' ? 'kurpirkt' : 'salidzini',
@@ -210,6 +214,9 @@ function sanitizePinnedItems(arr) {
       price: Number.isFinite(price) && price >= 0 ? price : null,
       deliveryCost: deliv != null && Number.isFinite(deliv) && deliv >= 0 ? deliv : null,
       serviceFee: svcFee != null && Number.isFinite(svcFee) && svcFee >= 0 ? svcFee : null,
+      freeShippingThreshold: freeThresh != null && Number.isFinite(freeThresh) && freeThresh > 0 ? freeThresh : null,
+      pickupAvailable: Boolean(raw.pickupAvailable),
+      pickupFee: pFee != null && Number.isFinite(pFee) && pFee >= 0 ? pFee : null,
       url: sanitizeHttpUrl(raw.url, true),
       image: sanitizeHttpUrl(raw.image, true),
       savedAt: Number.isFinite(Number(raw.savedAt)) ? Number(raw.savedAt) : Date.now(),
@@ -300,6 +307,20 @@ export function mergeSettings(loaded) {
     }
   }
 
+  // v4 shop hygiene migration: remove dead/closed shops and moved hybrid marketplaces from trustedShops
+  let trustedShops =
+    Array.isArray(src.trustedShops) && src.trustedShops.length > 0
+      ? cleanStringList(src.trustedShops, DEFAULT_SETTINGS.trustedShops, 200, 100)
+      : [...DEFAULT_SETTINGS.trustedShops];
+
+  if (savedRulesVer < 4 && RULES_VERSION >= 4) {
+    const removedTrusted = new Set(
+      (Array.isArray(V4_REMOVED_TRUSTED) ? V4_REMOVED_TRUSTED : []).map((s) => String(s).toLowerCase().trim())
+    );
+    const cleanedTrusted = trustedShops.filter((s) => !removedTrusted.has(s));
+    trustedShops = cleanedTrusted.length > 0 ? cleanedTrusted : [...DEFAULT_SETTINGS.trustedShops];
+  }
+
   return {
     enabled: boolOr(src.enabled, DEFAULT_SETTINGS.enabled),
     theme: VALID_THEMES.includes(src.theme) ? src.theme : DEFAULT_SETTINGS.theme,
@@ -318,6 +339,12 @@ export function mergeSettings(loaded) {
         ? Math.floor(maxPerShopNum)
         : DEFAULT_SETTINGS.maxPerShop,
     includeDeliveryInPrice: boolOr(src.includeDeliveryInPrice, DEFAULT_SETTINGS.includeDeliveryInPrice),
+    deliveryMode: VALID_DELIVERY_MODES.includes(src.deliveryMode)
+      ? src.deliveryMode
+      : DEFAULT_SETTINGS.deliveryMode,
+    hideVatZero: boolOr(src.hideVatZero, DEFAULT_SETTINGS.hideVatZero),
+    hidePtacListed: boolOr(src.hidePtacListed, DEFAULT_SETTINGS.hidePtacListed),
+    onlyPickup: boolOr(src.onlyPickup, DEFAULT_SETTINGS.onlyPickup),
     hoverZoom: boolOr(src.hoverZoom, DEFAULT_SETTINGS.hoverZoom),
     onlyTrustedShops: boolOr(src.onlyTrustedShops, DEFAULT_SETTINGS.onlyTrustedShops),
     onlyInStock: boolOr(src.onlyInStock, DEFAULT_SETTINGS.onlyInStock),
@@ -327,10 +354,7 @@ export function mergeSettings(loaded) {
         : DEFAULT_SETTINGS.minRating,
     sortBy: VALID_SORT_MODES.includes(src.sortBy) ? src.sortBy : DEFAULT_SETTINGS.sortBy,
     blacklistedShops: cleanStringList(src.blacklistedShops, DEFAULT_SETTINGS.blacklistedShops, 300, 100),
-    trustedShops:
-      Array.isArray(src.trustedShops) && src.trustedShops.length > 0
-        ? cleanStringList(src.trustedShops, DEFAULT_SETTINGS.trustedShops, 200, 100)
-        : [...DEFAULT_SETTINGS.trustedShops],
+    trustedShops,
     rulesVersion: RULES_VERSION,
     accessoryRulesCustom: isCustomRules,
     accessoryStopwords: accStopwords,
@@ -560,7 +584,11 @@ export function parseImportedSettingsJson(jsonText) {
     throw new Error('Файл настроек слишком большой или повреждён');
   }
   const parsed = JSON.parse(jsonText);
-  if (isPlainObject(parsed) && parsed._format === 'lv-price-pro-settings' && isPlainObject(parsed.settings)) {
+  if (
+    isPlainObject(parsed) &&
+    (parsed._format === 'lv-price-pro-settings' || parsed._format === 'lv-price-pro-backup') &&
+    isPlainObject(parsed.settings)
+  ) {
     return mergeSettings(parsed.settings);
   }
   if (isPlainObject(parsed) && ('blacklistedShops' in parsed || 'viewMode' in parsed || 'accessoryStopwords' in parsed)) {

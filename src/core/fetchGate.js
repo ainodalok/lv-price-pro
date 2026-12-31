@@ -27,6 +27,40 @@ let idbDisabled = false;
 
 let gateChannel = null;
 let gateChannelDisabled = false;
+let webLocksDisabled = false;
+const LEASE_PREFIX = 'lvpp_gate_lease_v1_';
+const LEASE_TTL_MS = 15000;
+const TAB_OWNER_ID = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+export function isFirefoxContentSandbox() {
+  try {
+    if (typeof exportFunction === 'function' || typeof cloneInto === 'function') return true;
+    if (typeof window !== 'undefined' && 'wrappedJSObject' in window) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+export function isXrayLockError(err) {
+  const msg = String(err?.message || err || '');
+  const name = String(err?.name || '');
+  return (
+    /permission denied/i.test(msg) ||
+    /access property\s+["']?then["']?/i.test(msg) ||
+    name === 'SecurityError'
+  );
+}
+
+export function shouldUseWebLocks() {
+  if (webLocksDisabled || isFirefoxContentSandbox()) return false;
+  try {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : null;
+    return Boolean(locks && typeof locks.request === 'function');
+  } catch {
+    return false;
+  }
+}
 
 function clamp(val, min, max) {
   return Math.min(max, Math.max(min, val));
@@ -492,22 +526,92 @@ function withFallbackHostLock(hostKey, signal, fn) {
     });
 }
 
+function tryAcquireStorageLease(leaseKey, token) {
+  if (typeof window === 'undefined' || !window.localStorage) return true;
+  try {
+    const now = Date.now();
+    const raw = window.localStorage.getItem(leaseKey);
+    if (raw) {
+      const sep = raw.indexOf(':');
+      const exp = sep > 0 ? Number(raw.slice(0, sep)) : 0;
+      const owner = sep > 0 ? raw.slice(sep + 1) : '';
+      if (owner !== token && Number.isFinite(exp) && exp > now) {
+        return false;
+      }
+    }
+    window.localStorage.setItem(leaseKey, `${now + LEASE_TTL_MS}:${token}`);
+    const verify = window.localStorage.getItem(leaseKey);
+    return verify === `${now + LEASE_TTL_MS}:${token}` || !verify;
+  } catch {
+    // Private mode / quota errors: degrade cleanly to in-tab lock
+    return true;
+  }
+}
+
+function releaseStorageLease(leaseKey, token) {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const raw = window.localStorage.getItem(leaseKey);
+    if (raw && raw.endsWith(`:${token}`)) {
+      window.localStorage.removeItem(leaseKey);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function withCrossTabFallbackLock(hostKey, signal, fn) {
+  return withFallbackHostLock(hostKey, signal, async () => {
+    if (signal?.aborted) throw makeAbortError();
+    const leaseKey = `${LEASE_PREFIX}${hostKey}`;
+    const token = `${TAB_OWNER_ID}_${Math.random().toString(36).slice(2, 6)}`;
+    const waitStart = Date.now();
+    while (!tryAcquireStorageLease(leaseKey, token)) {
+      if (signal?.aborted) throw makeAbortError();
+      if (Date.now() - waitStart > LEASE_TTL_MS) break;
+      await abortableSleep(120, signal);
+    }
+    try {
+      return await fn();
+    } finally {
+      releaseStorageLease(leaseKey, token);
+    }
+  });
+}
+
 function withHostLock(hostKey, signal, fn) {
   if (signal?.aborted) {
     return Promise.reject(makeAbortError());
   }
-  const locks = typeof navigator !== 'undefined' ? navigator.locks : null;
-  if (locks && typeof locks.request === 'function') {
-    const lockName = `lvpp_fetch_gate_${hostKey}`;
-    try {
-      const opts = signal ? { signal } : {};
-      return locks.request(lockName, opts, () => fn());
-    } catch (err) {
-      if (err?.name === 'AbortError') return Promise.reject(err);
-      return withFallbackHostLock(hostKey, signal, fn);
-    }
+  // Never invoke navigator.locks.request inside Firefox content script sandbox:
+  // Gecko Xray Vision rejects page-compartment LockManager accessing `.then` on a content-script Promise!
+  if (!shouldUseWebLocks()) {
+    return withCrossTabFallbackLock(hostKey, signal, fn);
   }
-  return withFallbackHostLock(hostKey, signal, fn);
+  const locks = navigator.locks;
+  const lockName = `lvpp_fetch_gate_${hostKey}`;
+  let callbackInvoked = false;
+  try {
+    const opts = signal ? { signal } : {};
+    const lockPromise = locks.request(lockName, opts, () => {
+      callbackInvoked = true;
+      return fn();
+    });
+    return Promise.resolve(lockPromise).catch((err) => {
+      if (err?.name === 'AbortError') throw err;
+      if (isXrayLockError(err)) {
+        webLocksDisabled = true;
+        if (!callbackInvoked) {
+          return withCrossTabFallbackLock(hostKey, signal, fn);
+        }
+      }
+      throw err;
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') return Promise.reject(err);
+    if (isXrayLockError(err)) webLocksDisabled = true;
+    return withCrossTabFallbackLock(hostKey, signal, fn);
+  }
 }
 
 // ==================== PUBLIC GATE API ====================

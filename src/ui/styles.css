@@ -93,8 +93,8 @@ svg:not(.lvpp-sparkline) {
 .lvpp-shell {
   --lvpp-safe-bottom: min(env(safe-area-inset-bottom, 0px), 44px);
   min-height: 100vh;
-  min-height: 100svh;
-  min-height: var(--lvpp-vv-h, 100svh);
+  min-height: 100dvh;
+  min-height: max(100svh, var(--lvpp-vv-h, 100svh));
   background: var(--bg);
   color: var(--text);
   display: flex;
@@ -968,10 +968,13 @@ input[type="search"]::-webkit-search-cancel-button {
   background: var(--bg-input);
   border-radius: 2px;
   overflow: hidden;
-  display: none;
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 0.15s ease;
 }
 .lvpp-progress-bar.is-active {
-  display: block;
+  visibility: visible;
+  opacity: 1;
 }
 .lvpp-progress-fill {
   height: 100%;

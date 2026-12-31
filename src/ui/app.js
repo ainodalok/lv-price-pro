@@ -209,6 +209,18 @@ function isSameOriginShopProfileUrl(shopUrl) {
   }
 }
 
+function safeHistoryState(obj) {
+  if (!obj) return null;
+  try {
+    if (typeof cloneInto === 'function' && typeof window !== 'undefined') {
+      return cloneInto(obj, window);
+    }
+  } catch {
+    return null;
+  }
+  return obj;
+}
+
 export class LvPriceProApp {
   constructor(adapter, pageType, initialParsed, stylesCss) {
     this.adapter = adapter;
@@ -642,7 +654,7 @@ export class LvPriceProApp {
 
     this.hostEl = document.createElement('div');
     this.hostEl.id = 'lvpp-root';
-    this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
+    this.applyHostTheme(this.settings.theme);
     this.shadow = this.hostEl.attachShadow({ mode: 'open' });
 
     attachShadowStyles(this.shadow, this.stylesCss);
@@ -769,7 +781,7 @@ export class LvPriceProApp {
       const prevMeta = Boolean(this.settings?.metaSearchEnabled);
       this.settings = nextSettings;
       syncBootCache(this.settings.enabled, this.settings.theme);
-      this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
+      this.applyHostTheme(this.settings.theme);
       if (prevEnabled !== this.settings.enabled) {
         if (this.settings.enabled) this.enableOverlay();
         else this.disableOverlay();
@@ -851,7 +863,7 @@ export class LvPriceProApp {
       this.shopLegalMap = latestLegal instanceof Map ? latestLegal : new Map();
       this.cart = latestCart || { v: 1, slots: [] };
       syncBootCache(this.settings.enabled, this.settings.theme);
-      this.hostEl?.setAttribute('data-theme', this.settings.theme || 'dark');
+      this.applyHostTheme(this.settings.theme);
       this.gateStatus = getGateStatus(this.urlObj.hostname);
 
       if (this.settings.enabled && !this.overlayActive) {
@@ -877,6 +889,18 @@ export class LvPriceProApp {
     }
   }
 
+  applyHostTheme(theme) {
+    const t = theme === 'light' ? 'light' : 'dark';
+    this.hostEl?.setAttribute('data-theme', t);
+    try {
+      if (this.overlayActive || document.documentElement.classList.contains('lvpp-active')) {
+        document.documentElement.setAttribute('data-lvpp-theme', t);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   injectHostToggleStyle() {
     if (document.getElementById('lvpp-host-style')) return;
     const s = document.createElement('style');
@@ -888,8 +912,15 @@ export class LvPriceProApp {
       html.lvpp-active {
         margin: 0 !important;
         padding: 0 !important;
+        min-height: 100% !important;
+        background-color: #0d1117 !important;
+        color-scheme: dark !important;
         overflow-x: hidden !important;
         overflow-x: clip !important;
+      }
+      html.lvpp-active[data-lvpp-theme="light"] {
+        background-color: #f4f6fa !important;
+        color-scheme: light !important;
       }
       #lvpp-root {
         display: block;
@@ -922,7 +953,7 @@ export class LvPriceProApp {
     this.overlayActive = true;
     document.documentElement.classList.add('lvpp-active');
     this.container.classList.remove('is-disabled');
-    this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
+    this.applyHostTheme(this.settings.theme);
     if (this.pageType === 'home') {
       this.renderHome();
     } else {
@@ -967,6 +998,7 @@ export class LvPriceProApp {
   disableOverlay() {
     this.overlayActive = false;
     document.documentElement.classList.remove('lvpp-active');
+    document.documentElement.removeAttribute('data-lvpp-theme');
     this.container.classList.add('is-disabled');
     clearTimeout(this.hashDebounceTimer);
     this.hashDebounceTimer = null;
@@ -2134,7 +2166,7 @@ export class LvPriceProApp {
 
     this.shadow.querySelector('[data-action="toggle-theme"]')?.addEventListener('click', async () => {
       this.settings.theme = this.settings.theme === 'dark' ? 'light' : 'dark';
-      this.hostEl.setAttribute('data-theme', this.settings.theme);
+      this.applyHostTheme(this.settings.theme);
       await this.persistSettings();
       const btn = this.shadow.querySelector('[data-action="toggle-theme"]');
       if (btn) mountChildren(btn, icon(this.settings.theme === 'dark' ? 'sun' : 'moon'));
@@ -2892,8 +2924,9 @@ export class LvPriceProApp {
     try {
       const hash = encodeHashFilter(this.localQuery);
       const targetHref = hash ? `${newUrl}#${hash}` : newUrl;
-      if (pushHistory) window.history.pushState({ lvppServerMin: cleanMin }, '', targetHref);
-      else window.history.replaceState({ lvppServerMin: cleanMin }, '', targetHref);
+      const stateObj = safeHistoryState({ lvppServerMin: cleanMin });
+      if (pushHistory) window.history.pushState(stateObj, '', targetHref);
+      else window.history.replaceState(stateObj, '', targetHref);
     } catch {
       // ignore
     }
@@ -3193,7 +3226,7 @@ export class LvPriceProApp {
         const hash = encodeHashFilter(this.localQuery);
         const cleanBase = this.urlObj.href.split('#')[0];
         const targetHref = hash ? `${cleanBase}#${hash}` : cleanBase;
-        window.history.pushState({ lvppServerMin: cleanMin }, '', targetHref);
+        window.history.pushState(safeHistoryState({ lvppServerMin: cleanMin }), '', targetHref);
       } catch {
         // ignore
       }
@@ -3387,9 +3420,13 @@ export class LvPriceProApp {
     const isChallenge = Boolean(w.isChallenge && !w.isRateLimit);
     const desktopPopup = canUseDesktopVerifyPopup();
     const whereText = w.pageNum ? `на стр. ${w.pageNum}` : 'при загрузке';
+    const rawMsg = String(w.message || '');
+    const friendlyMsg = /permission denied|access property|failed to fetch|networkerror/i.test(rawMsg)
+      ? `Не удалось загрузить страницу ${whereText}`
+      : rawMsg;
     const title = isChallenge
-      ? `Сайт запросил проверку безопасности ${whereText} (${w.message})`
-      : w.message;
+      ? `Сайт запросил проверку безопасности ${whereText} (${rawMsg})`
+      : friendlyMsg;
     const hint = isChallenge
       ? 'Подгрузка поставлена на паузу. Пройдите проверку — загрузка продолжится автоматически.'
       : w.isPageCap
@@ -7787,7 +7824,7 @@ export class LvPriceProApp {
           restoredParts.push(`история цен (${skuCnt} SKU)`);
         }
         syncBootCache(this.settings.enabled, this.settings.theme);
-        this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
+        this.applyHostTheme(this.settings.theme);
         this.syncShellControls();
         if (!this.settings.enabled) {
           this.disableOverlay();

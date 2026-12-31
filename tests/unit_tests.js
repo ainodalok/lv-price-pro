@@ -1,4 +1,4 @@
-// Comprehensive 52-test V8 unit suite covering tokenizer, operators, parsers,
+// Comprehensive 53-test V8 unit suite covering tokenizer, operators, parsers,
 // security/ReDoS/storage hardening, Cloudflare safety, real iPhone 18 listings,
 // v1.4.0 PTAC Shield/Honest Pricing/StagingBuffer, v1.5.0 Stemmer/Spec Ontology/
 // Baymard Facets/Canonical Model Grouping/Accessory Classifier v4/Unit-Price Pipeline,
@@ -22,7 +22,7 @@ import {
 } from '../src/core/cartStore.js';
 import { DEFAULT_SETTINGS, TRUSTED_LV_SHOPS } from '../src/core/constants.js';
 import { checkVariantVeto, groupItemsByModel, normalizeSku } from '../src/core/entityResolver.js';
-import { clearHostCooldown, getGateStatus } from '../src/core/fetchGate.js';
+import { clearHostCooldown, getGateStatus, isFirefoxContentSandbox, isXrayLockError, shouldUseWebLocks } from '../src/core/fetchGate.js';
 import {
   applyPipeline,
   buildPriceHistogram,
@@ -2051,6 +2051,24 @@ export function runAllTests() {
         pinMig.pinnedItems[0].isVatZero === true,
       `Pinned item must preserve isUsed & isVatZero: ${JSON.stringify(pinMig.pinnedItems[0])}`
     );
+  });
+
+  test('v2.0.1 Firefox Xray Vision guard: bypasses navigator.locks in Firefox content script sandbox & detects Xray errors', () => {
+    assert(isXrayLockError(new Error('Permission denied to access property "then"')) === true, 'Must detect Firefox Xray .then error');
+    assert(isXrayLockError({ name: 'SecurityError', message: 'blocked' }) === true, 'Must detect SecurityError');
+    assert(isXrayLockError(new Error('HTTP 500')) === false, 'Must not flag regular HTTP errors as Xray');
+
+    // Simulate Firefox WebExtension content script sandbox (exportFunction global present)
+    const hadExportFn = 'exportFunction' in globalThis;
+    const prevExportFn = globalThis.exportFunction;
+    try {
+      globalThis.exportFunction = () => {};
+      assert(isFirefoxContentSandbox() === true, 'exportFunction presence must identify Firefox content sandbox');
+      assert(shouldUseWebLocks() === false, 'shouldUseWebLocks() must return false in Firefox content sandbox');
+    } finally {
+      if (hadExportFn) globalThis.exportFunction = prevExportFn;
+      else delete globalThis.exportFunction;
+    }
   });
 
   const passed = results.filter((r) => r.pass).length;

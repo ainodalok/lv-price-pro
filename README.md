@@ -101,7 +101,7 @@
 | `src/core/fetchGate.js` | Вежливый планировщик запросов (`navigator.locks`, EWMA jitter, `Retry-After`, «Щадящий режим», 20-мин IDB-кэш) + `cfVerify.js` (Zero-Iframe) и `stagingBuffer.js` |
 | `src/boot.js` | Лёгкий anti-FOUC скрипт на `document_start` (scoped `visibility: hidden` + uncloak для Cloudflare/hCaptcha/CMP) |
 | `scripts/sync_ptac.py` | Скрипт синхронизации открытых CC0-реестров PTAC с `data.gov.lv` (CKAN API) в `src/data/ptacSnapshot.js` |
-| `tests/` | 52 юнит-теста (`unit_tests.js`), автоматический release gate (`release_gate.py`) и локальный тестовый сервер с фикстурами (`test_server.py`) |
+| `tests/` | 53 юнит-теста (`unit_tests.js`), автоматический release gate (`release_gate.py`) и локальный тестовый сервер с фикстурами (`test_server.py`) |
 
 ---
 
@@ -127,7 +127,7 @@ python3 tests/test_server.py 8765
 ```
 
 После запуска открой в браузере:
-- `http://127.0.0.1:8765/tests/unit_tests.html` — 52 юнит-теста
+- `http://127.0.0.1:8765/tests/unit_tests.html` — 53 юнит-теста
 - `http://127.0.0.1:8765/kingston-16gb-ddr5` — фикстура Salidzini.lv
 - `http://127.0.0.1:8765/cena.php?q=iphone+15` — фикстура KurPirkt.lv
 

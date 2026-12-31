@@ -1,0 +1,44 @@
+name: Sync PTAC Snapshot (Monthly)
+
+on:
+  schedule:
+    # 1st of every month at 05:00 UTC
+    - cron: '0 5 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-ptac
+  cancel-in-progress: true
+
+jobs:
+  sync-ptac:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch latest PTAC registers from data.gov.lv
+        run: python3 scripts/sync_ptac.py
+
+      - name: Validate snapshot & build with release gate
+        run: python3 tests/release_gate.py
+
+      - name: Commit updated PTAC snapshot if changed
+        run: |
+          if git diff --quiet -- src/data/ptacSnapshot.js; then
+            echo "No PTAC snapshot changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/data/ptacSnapshot.js
+          git commit -m "chore(ptac): monthly sync PTAC snapshot from data.gov.lv"
+          git push

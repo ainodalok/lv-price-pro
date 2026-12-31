@@ -2,6 +2,7 @@
 // Zero ES2018 lookbehinds (100% compatible with Safari iOS < 16.4 and all modern browsers).
 
 import { CYRILLIC_UNIT_MAP, KNOWN_UNITS } from './constants.js';
+import { repairMixedScript, stemToken } from './stemmer.js';
 
 const DIACRITICS_MAP = {
   'ā': 'a', 'č': 'c', 'ē': 'e', 'ģ': 'g', 'ī': 'i', 'ķ': 'k',
@@ -125,8 +126,23 @@ export function canonicalizeSynonym(term) {
  * Tokenize a product title into a rich searchable index.
  */
 export function buildSearchIndex(text) {
-  const clean = stripDiacritics(text || '');
+  const repaired = repairMixedScript(text || '');
+  const clean = stripDiacritics(repaired);
   const tokens = new Set();
+  const stems = new Set();
+
+  // Pre-diacritic stemming for Latvian & Russian inflections (dual index: tokens + stems)
+  const rawLower = repaired.normalize('NFC').toLowerCase();
+  const rawWords = rawLower.match(/[a-zāčēģīķļņšūžа-яё0-9]+/g);
+  if (rawWords) {
+    for (let i = 0; i < rawWords.length; i++) {
+      const w = rawWords[i];
+      if (w.length >= 4 && !/\d/.test(w)) {
+        const st = stemToken(w);
+        if (st && st.length >= 3) stems.add(st);
+      }
+    }
+  }
 
   let pre = clean
     .replace(/(\d+(?:[.,]\d+)?)\s*(?:''|"|″|”)/g, '$1inch ')
@@ -267,6 +283,7 @@ export function buildSearchIndex(text) {
 
   return {
     tokens,
+    stems,
     phraseText: normalizeForPhrase(clean),
   };
 }
@@ -290,27 +307,45 @@ const NON_SKU_PATTERNS = [
   /^\d+(?:GB|TB|MB|KB|MHZ|GHZ|HZ|MT|MTS|W|KW|V|A|AH|MAH|MM|CM|KG|MP|FPS|RPM|DB|LM|NM|K|DPI|MBPS|GBPS|TBW|INCH)$/i,
   /^\d+X\d+(?:GB|TB|MB|AH|W|MM)?$/i,
   /^\d+-\d+(?:HZ|V|W|MM|INCH)$/i,
+  /^\d{2,4}-?BIT$/i,
   /^\d{2,3}-?PIN$/i,
   /^PC[2345]L?-\d{4,5}[A-Z]{0,2}$/i,
   /^(?:(?:SO|U|R|LR)?-?DIMM(?:-\d+)?|\d+-?PIN-?(?:SO)?DIMM)$/i,
   /^(?:LP|G)?DDR[234567]X?(?:-[A-Z0-9]+)*$/i,
   /^CL\d{1,2}(?:-\d{1,3})*$/i,
   /^80\+?PLUS(?:-[A-Z0-9]+)*$/i,
+  /^PCI-?E-?\d(?:\.\d)?$/i,
+  /^ATX-?\d(?:\.\d)?$/i,
+  /^USB-?\d(?:\.\d)?(?:GEN\d)?$/i,
+  /^(?:HDMI|DP)-?\d(?:\.\d)?[A-Z]?$/i,
+  /^WI-?FI-?\d[A-Z]?$/i,
+  /^\d+(?:GB|TB|MB)-\d+(?:GB|TB|MB)$/i,
+  /^\d+HZ-\d+(?:\.\d+)?MS$/i,
+  /^\d+(?:GB|TB|MB|MHZ|HZ|W)-[A-Z]+$/i,
   /^(?:PCI[E]?[345]|GEN[345]|USB[234]|HDMI\d|DP\d|WIFI\dE?|BT\d|5G|4G|LTE|4K|8K|2K|QHD|UHD|FHD|HD|IP\d{2}|ATX\d|WIN\d{1,2}|OS\d+|M[1234]|A\d{2}|S\d{2}|I[3579]-\d{4,5}[A-Z]{0,2}|R[3579]-\d{4}[A-Z]{0,2})$/i,
   /^(?:RTX|GTX|RX|ARC)\d{3,4}(?:TI|XT|XTX|SUPER)?$/i,
   /^\d{3,4}X\d{3,4}[PI]?$/i,
   /^20\d{2}$/,
 ];
 
-// Modern Apple SKUs can have a single digit (e.g. MHRX4HX/A, MJRR4HX/A, MFHP4ZM/A, MFHP4ZM-A)
-const APPLE_SKU_RE = /^[A-Z]{3,5}\d[A-Z0-9]{1,3}(?:\/[A-Z]{1,2}|-[A-Z])?$/;
+// Modern Apple SKUs including early-digit models (e.g. MHRX4HX/A, MFHP4ZM/A, MC2L4HX/A, MX2U3ZM/A, MFHP4ZM-A)
+const APPLE_SKU_RE = /^(?:M[A-Z0-9]{4}[A-Z]{2}(?:\/[A-Z]|-[A-Z])|[A-Z]{3,5}\d[A-Z0-9]{1,3}(?:\/[A-Z]{1,2}|-[A-Z])?)$/;
+const LOGITECH_SKU_RE = /^9\d{2}-\d{6}$/;
+const BOSCH_SKU_RE = /^0601[A-Z0-9]{6}$/;
+const LENOVO_MTM_RE = /^(?:8[0-3]|2[01]|1[123]|90|ZA)[A-Z0-9]{6}[A-Z]{2}$/;
+const ASUS_MPN_RE = /^90[A-Z]{2}[A-Z0-9]{4}-[A-Z0-9]{4,8}$/;
+const SPACED_APPLE_SKU_RE = /\b(M[A-Z0-9]{3})\s+(\d)\s+([A-Z]{2}\/[A-Z])\b/gi;
 
 function scoreSku(raw, core, isAppleSku) {
   let score = Math.min(core.length, 20);
-  if (/\/[A-Z]{1,2}$/.test(raw)) score += 25;
+  if (/\/(?:[A-Z]{1,2}|\d{1,3}[A-Z]{0,2})$/.test(raw)) score += 25;
+  else if (/#[A-Z0-9]{2,4}$/.test(raw)) score += 24;
   else if (isAppleSku && /-[A-Z]$/.test(raw)) score += 20;
   if (core.includes('.')) score += 15;
   if (core.length >= 10) score += 12;
+  if (LENOVO_MTM_RE.test(core)) score += 16;
+  if (ASUS_MPN_RE.test(core)) score += 16;
+  if (LOGITECH_SKU_RE.test(core) || BOSCH_SKU_RE.test(core)) score += 14;
   // Count alpha<->digit transitions (real OEM SKUs like KVR56U46BS8-16 have many)
   const segs = core.match(/[A-Z]+|\d+/g) || [];
   score += Math.min(12, segs.length * 2);
@@ -322,19 +357,32 @@ function scoreSku(raw, core, isAppleSku) {
 
 /**
  * Extract likely manufacturer SKU / part numbers from a product title.
- * Handles hyphenated SKUs (KF560C36BBEAK2-16, KVR56U46BS8-16, ROG-STRIX-RTX4070-O12G-GAMING),
- * Apple SKUs (MTP03PX/A, MHRX4HX/A, MFHP4ZM-A, MHRX4HX/A-APPLE), and dotted Acer/HP SKUs (NX.K9XEL.002).
- * Prioritizes real manufacturer SKUs over short distributor codes and rejects RAM/PSU spec tokens.
+ * Handles hyphenated/underscored SKUs, spaced/early-digit Apple SKUs (MFHP 4 ZM/A, MC2L4HX/A),
+ * numeric slash SKUs (KVR32N22S8/16, HD9252/90), HP #ABB, Logitech 9xx-xxxxxx, Bosch 0601xxxxxx,
+ * Lenovo 10-char MTM (82XV006VPB), ASUS 90xx... and dotted Acer SKUs while rejecting spec codes.
  */
 export function extractSkus(title) {
   if (!title) return [];
-  const candidates = title.match(/\b[A-Z0-9][A-Z0-9.-]{4,32}[A-Z0-9](?:\/[A-Z]{1,2})?(?:-APPLE)?\b/g) || [];
+  const prepped = String(title).replace(SPACED_APPLE_SKU_RE, '$1$2$3');
+  const candidates =
+    prepped.match(
+      /\b[A-Za-z0-9][A-Za-z0-9._-]{4,32}[A-Za-z0-9](?:#[A-Za-z0-9]{2,4}|\/(?:[A-Za-z]{1,2}|\d{1,3}[A-Za-z]{0,2}))?(?:-APPLE)?\b/gi
+    ) || [];
   const scored = [];
   const seen = new Set();
 
   for (const rawCand of candidates) {
-    const raw = rawCand.replace(/-APPLE$/, '');
-    const core = raw.replace(/\/[A-Z]{1,2}$/, '');
+    const stripped = rawCand.replace(/-APPLE$/i, '');
+    const hasUpper = /[A-Z]/.test(stripped);
+    const hasLower = /[a-z]/.test(stripped);
+    // Reject mixed TitleCase strings ("RTX4070-Gaming", "256GB-Black"); allow lowercase SKUs with >= 3 digits
+    if (hasLower) {
+      if (hasUpper) continue;
+      if ((stripped.match(/\d/g) || []).length < 3) continue;
+    }
+
+    const raw = stripped.toUpperCase().replace(/_/g, '-');
+    const core = raw.replace(/(?:#[A-Z0-9]{2,4}|\/(?:[A-Z]{1,2}|\d{1,3}[A-Z]{0,2}))$/, '');
     if (core.length < 6) continue;
     if (/[-.]{2}|^[-.]|[-.]$/.test(core)) continue;
     // Skip decimals/IP-like numeric strings
@@ -343,16 +391,26 @@ export function extractSkus(title) {
     const letters = (core.match(/[A-Z]/g) || []).length;
     const digits = (core.match(/\d/g) || []).length;
     const isAppleSku = APPLE_SKU_RE.test(raw);
-    if (letters < 2 || (digits < 2 && !(isAppleSku && digits >= 1))) continue;
+    const isSpecialNumeric = LOGITECH_SKU_RE.test(core) || BOSCH_SKU_RE.test(core);
+
+    if (!isSpecialNumeric && (letters < 2 || (digits < 2 && !(isAppleSku && digits >= 1)))) continue;
     if (NON_SKU_PATTERNS.some((re) => re.test(core))) continue;
-    if (!core.includes('-') && !core.includes('.') && digits < 3 && (letters < 4 || core.length < 7)) continue;
+    if (
+      !isSpecialNumeric &&
+      !isAppleSku &&
+      !core.includes('-') &&
+      !core.includes('.') &&
+      digits < 3 &&
+      (letters < 4 || core.length < 7)
+    ) {
+      continue;
+    }
     if (/^(?:IPHONE|GALAXY|XIAOMI|REDMI|POCO|PIXEL|RYZEN|INTEL|CORE|GEFORCE|RADEON|THINKPAD|IDEAPAD|MACBOOK|PROBOOK|ELITEBOOK)\d+[A-Z]*$/i.test(core)) {
       continue;
     }
 
-    const key = raw.toUpperCase();
-    if (!seen.has(key)) {
-      seen.add(key);
+    if (!seen.has(raw)) {
+      seen.add(raw);
       scored.push({ raw, score: scoreSku(raw, core, isAppleSku) });
     }
   }

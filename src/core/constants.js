@@ -1,6 +1,6 @@
 // Default settings, presets, accessory rules, and unit constants
 
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.5.0';
 export const RULES_VERSION = 4;
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';
@@ -130,7 +130,7 @@ export const V3_ADDED_BRANDS = [];
 
 export const VALID_PER_PAGE = [0, 30, 50, 100, 200];
 export const VALID_VIEW_MODES = ['table', 'list', 'grid'];
-export const VALID_SORT_MODES = ['price_asc', 'price_desc', 'relevance', 'rating_desc', 'shop_asc'];
+export const VALID_SORT_MODES = ['price_asc', 'price_desc', 'unit_price_asc', 'relevance', 'rating_desc', 'shop_asc'];
 export const VALID_THEMES = ['dark', 'light'];
 export const VALID_DELIVERY_MODES = ['courier', 'pickup'];
 
@@ -144,6 +144,7 @@ export const DEFAULT_SETTINGS = {
   hideAccessories: false,
   hideUsed: false,
   deduplicate: true,
+  groupByModel: false,
   maxPerShop: 0,
   includeDeliveryInPrice: false,
   deliveryMode: 'courier',

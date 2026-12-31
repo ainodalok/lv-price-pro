@@ -334,6 +334,7 @@ export function mergeSettings(loaded) {
     hideAccessories: boolOr(src.hideAccessories, DEFAULT_SETTINGS.hideAccessories),
     hideUsed: boolOr(src.hideUsed, DEFAULT_SETTINGS.hideUsed),
     deduplicate: boolOr(src.deduplicate, DEFAULT_SETTINGS.deduplicate),
+    groupByModel: boolOr(src.groupByModel, DEFAULT_SETTINGS.groupByModel),
     maxPerShop:
       Number.isFinite(maxPerShopNum) && maxPerShopNum >= 0 && maxPerShopNum <= 3
         ? Math.floor(maxPerShopNum)

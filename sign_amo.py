@@ -142,7 +142,7 @@ def api_request(
     if send_auth is None:
         send_auth = (urllib.parse.urlparse(url).hostname or "").lower() == "addons.mozilla.org"
     headers = {
-        "User-Agent": "LVPricePro-AMO-Signer/1.4",
+        "User-Agent": "LVPricePro-AMO-Signer/1.5",
     }
     if send_auth:
         headers["Authorization"] = f"JWT {make_jwt(issuer, secret)}"
@@ -373,9 +373,9 @@ def main():
         else:
             raise
 
-    # Step 4: Poll version status until signed file URL is ready (with transient error retries)
+    # Step 4: Poll version status until signed file URL is ready (up to 7.5 min, with transient error retries)
     file_url = None
-    for attempt in range(60):
+    for attempt in range(150):
         fobj = ver_obj.get("file") or {}
         status = fobj.get("status", "")
         url = fobj.get("url") or ""
@@ -384,7 +384,7 @@ def main():
             break
         if status in ("disabled", "rejected"):
             raise RuntimeError(f"AMO rejected version (status={status}): {json.dumps(ver_obj, ensure_ascii=False)}")
-        if attempt % 5 == 0:
+        if attempt % 10 == 0:
             print(f"    status={status or 'pending'} ({attempt * 3}s)...")
         time.sleep(3)
         ver_obj = api_request_with_retry(

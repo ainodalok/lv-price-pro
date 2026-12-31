@@ -18,6 +18,8 @@ Verifies:
   8. PTAC snapshot schema validation (when src/data/ptacSnapshot.js is present)
   9. Shop hygiene (DEFAULT_SETTINGS does not pre-ban anete.lv; TRUSTED_LV_SHOPS excludes dead shops)
  10. Deterministic LF line endings across all dist text files and zip/xpi archives + BUILD_AMO.md in source zip
+ 11. v1.5.0 Intelligence modules combined size budget (< 40 KB unminified, when present)
+ 12. Virtual Scroller static hygiene checks (zero content-visibility, innerHTML, lookbehinds, unload)
 """
 
 import datetime
@@ -459,6 +461,47 @@ def main() -> int:
                     if Path(info.filename).suffix.lower() in TEXT_EXTS:
                         if b"\r" in zf.read(info.filename):
                             errors.append(f"{arc}:{info.filename} contains CRLF")
+
+    # 10. v1.5.0 Intelligence modules size budget (< 40 KB unminified combined; ~34.9 KB unminified / ~13.3 KB gzipped)
+    intel_files = [
+        ROOT / "src/core/stemmer.js",
+        ROOT / "src/core/specExtractor.js",
+        ROOT / "src/core/entityResolver.js",
+    ]
+    present_intel = [p for p in intel_files if p.exists()]
+    if present_intel:
+        intel_bytes = sum(p.stat().st_size for p in present_intel)
+        check(
+            intel_bytes < 40 * 1024,
+            f"Combined size of {', '.join(p.name for p in present_intel)} exceeds 40 KB ({intel_bytes} bytes)",
+        )
+
+    # 11. Virtual Scroller static hygiene checks (when src/ui/virtualScroller.js is present)
+    vs_path = ROOT / "src/ui/virtualScroller.js"
+    if vs_path.exists():
+        vs_raw = vs_path.read_bytes()
+        check(b"\r" not in vs_raw, "src/ui/virtualScroller.js contains CRLF")
+        vs_code = vs_raw.decode("utf-8")
+        check(
+            "content-visibility" not in vs_code.lower() and "contentvisibility" not in vs_code.lower(),
+            "src/ui/virtualScroller.js must NOT use content-visibility (conflicts with virtual scrolling)",
+        )
+        for name, pat in DANGEROUS_SINKS:
+            for m in re.finditer(pat, vs_code):
+                line_no = vs_code[: m.start()].count("\n") + 1
+                line_txt = vs_code.splitlines()[line_no - 1].strip()
+                errors.append(f"src/ui/virtualScroller.js:{line_no} contains {name}: {line_txt[:100]}")
+        for m in re.finditer(r"\(\?<[=!]", vs_code):
+            line_no = vs_code[: m.start()].count("\n") + 1
+            line_txt = vs_code.splitlines()[line_no - 1].strip()
+            errors.append(f"src/ui/virtualScroller.js:{line_no} contains ES2018 lookbehind: {line_txt[:100]}")
+        for m in re.finditer(
+            r"""addEventListener\s*\(\s*['"](?:unload|beforeunload)['"]|\bon(?:before)?unload\s*=""",
+            vs_code,
+        ):
+            line_no = vs_code[: m.start()].count("\n") + 1
+            line_txt = vs_code.splitlines()[line_no - 1].strip()
+            errors.append(f"src/ui/virtualScroller.js:{line_no} contains BFCache-breaking unload listener: {line_txt[:100]}")
 
     if errors:
         return fail(errors)

@@ -1,6 +1,7 @@
-// Comprehensive 32-test V8 unit suite covering tokenizer, operators, parsers,
+// Comprehensive 40-test V8 unit suite covering tokenizer, operators, parsers,
 // security/ReDoS/storage hardening, Cloudflare safety, real iPhone 18 listings,
-// and v1.4.0 PTAC Shield, Shop Normalizer, Honest Pricing, StagingBuffer & Fallback Parser.
+// v1.4.0 PTAC Shield/Honest Pricing/StagingBuffer, and v1.5.0 Stemmer, Spec Ontology,
+// Baymard Facets, Canonical Model Grouping, Accessory Classifier v4 & Unit-Price Pipeline.
 
 import { parseWithFallback } from '../src/adapters/fallbackParser.js';
 import { kurpirktAdapter } from '../src/adapters/kurpirkt.js';
@@ -11,6 +12,7 @@ import {
   salidziniAdapter,
 } from '../src/adapters/salidzini.js';
 import { DEFAULT_SETTINGS, TRUSTED_LV_SHOPS } from '../src/core/constants.js';
+import { checkVariantVeto, groupItemsByModel, normalizeSku } from '../src/core/entityResolver.js';
 import { clearHostCooldown, getGateStatus } from '../src/core/fetchGate.js';
 import {
   applyPipeline,
@@ -31,7 +33,22 @@ import {
 import { classifyResponseError, isChallengeDocument, parseRetryAfterMs } from '../src/core/safety.js';
 import { extractShopLegalInfo } from '../src/core/shopLegalCache.js';
 import { canonicalShop } from '../src/core/shopNormalizer.js';
+import {
+  buildFacetGroups,
+  computeUnitPrice,
+  extractSpecs,
+  matchesSelectedFacets,
+} from '../src/core/specExtractor.js';
 import { StagingBuffer } from '../src/core/stagingBuffer.js';
+import {
+  PROTECTED_BRAND_SET,
+  isFuzzySafePair,
+  isOsaLe1,
+  latvianStem,
+  repairMixedScript,
+  russianStem,
+  stemToken,
+} from '../src/core/stemmer.js';
 import { mergeSettings } from '../src/core/storage.js';
 import { buildSearchIndex, extractSkus, generateQueryVariants } from '../src/core/tokenizer.js';
 import { PTAC_SNAPSHOT } from '../src/data/ptacSnapshot.js';
@@ -869,6 +886,408 @@ export function runAllTests() {
     // P0-1: clearHostCooldown resets host cooldown immediately
     clearHostCooldown('www.salidzini.lv');
     assert(getGateStatus('www.salidzini.lv').cooldownUntilTs === 0, 'clearHostCooldown must zero cooldownUntilTs');
+  });
+
+  test('v1.5.0 stemmer: UTS #39 repairMixedScript, pre-diacritic LV/RU stemming & PROTECTED_BRAND_SET', () => {
+    // UTS #39 mixed-script homoglyph repair (Cyrillic а/Т/В inside Latin & Latin e inside Cyrillic)
+    assert(repairMixedScript('S\u0430msung R\u0422X 4070') === 'Samsung RTX 4070', 'Cyrillic homoglyphs in Latin should normalize to Latin');
+    assert(repairMixedScript('SM-S921\u0412') === 'SM-S921B', 'Mixed alphanumeric SKU with Cyrillic B must repair to Latin B');
+    assert(repairMixedScript('\u0447e\u0445\u043e\u043b') === '\u0447\u0435\u0445\u043e\u043b', 'Latin e inside Cyrillic чехол must repair to Cyrillic е');
+
+    // Pre-diacritic Latvian palatalization & inflection stemming
+    const stV1 = latvianStem('viedtālrunis');
+    const stV2 = latvianStem('viedtālruņa');
+    const stV3 = latvianStem('viedtālruņi');
+    assert(stV1 === stV2 && stV2 === stV3 && stV1 === 'viedtalrun', `LV viedtālrunis stems diverged: ${stV1}/${stV2}/${stV3}`);
+
+    assert(latvianStem('kabelis') === latvianStem('kabeļi'), `kabelis/kabeļi must share stem: ${latvianStem('kabelis')} vs ${latvianStem('kabeļi')}`);
+    assert(latvianStem('vāciņš') === latvianStem('vāciņi'), `vāciņš/vāciņi must share stem: ${latvianStem('vāciņš')} vs ${latvianStem('vāciņi')}`);
+    assert(latvianStem('austiņas') === latvianStem('austiņām'), `austiņas/austiņām must share stem: ${latvianStem('austiņas')} vs ${latvianStem('austiņām')}`);
+    assert(latvianStem('latvietis') === latvianStem('latvieši'), `latvietis/latvieši must share stem: ${latvianStem('latvietis')} vs ${latvianStem('latvieši')}`);
+
+    // Russian Snowball RV stemming
+    assert(russianStem('наушники') === russianStem('наушников'), `наушники/наушников must share stem: ${russianStem('наушники')} vs ${russianStem('наушников')}`);
+    assert(russianStem('чайники') === russianStem('чайников'), `чайники/чайников must share stem: ${russianStem('чайники')} vs ${russianStem('чайников')}`);
+    assert(russianStem('видеокарты') === russianStem('видеокарт'), `видеокарты/видеокарт must share stem: ${russianStem('видеокарты')} vs ${russianStem('видеокарт')}`);
+
+    // Protected brand guard
+    assert(PROTECTED_BRAND_SET.has('apple') && PROTECTED_BRAND_SET.has('canon') && PROTECTED_BRAND_SET.has('canyon'), 'PROTECTED_BRAND_SET missing expected brands');
+    assert(latvianStem('samsung') === 'samsung' && stemToken('Kingston') === 'kingston', 'Protected brands must never be stemmed');
+  });
+
+  test('v1.5.0 isOsaLe1 & queryParser fuzzy/stem guards (samsnug->samsung, canon!=canyon, rtx4070!=4080, -negated & "phrases" strict)', () => {
+    assert(isOsaLe1('samsnug', 'samsung') === true, 'Adjacent transposition samsnug->samsung must be OSA <= 1');
+    assert(isOsaLe1('kingston', 'kingstoen') === true, 'Single insertion must be OSA <= 1');
+    assert(isOsaLe1('samsung', 'samxxxx') === false, 'Distance > 1 must fail OSA <= 1');
+    assert(isFuzzySafePair('samsnug', 'samsung') === true, 'samsnug->samsung should be fuzzy-safe');
+    assert(isFuzzySafePair('canon', 'canyon') === false, 'Protected brand pair canon/canyon must NOT fuzzy-match');
+    assert(isFuzzySafePair('rtx4070', 'rtx4080') === false, 'Digit-bearing model tokens must NOT fuzzy-match');
+
+    const samsungItem = makeItem('Samsung Galaxy S25 256GB viedtālrunis');
+    const canyonItem = makeItem('Canyon CNE-CWC5 Webcam 1080p');
+    const gpu4080 = makeItem('ASUS GeForce RTX 4080 16GB OC');
+    const ruHeadphones = makeItem('Беспроводные наушники Sony WH-1000XM5');
+
+    assert(evaluateQuery(parseQuery('samsnug'), samsungItem) === true, 'Typo samsnug should match Samsung');
+    assert(evaluateQuery(parseQuery('canon'), canyonItem) === false, 'canon must NOT fuzzy-match Canyon');
+    assert(evaluateQuery(parseQuery('rtx4070'), gpu4080) === false, 'rtx4070 must NOT fuzzy-match RTX 4080');
+    assert(evaluateQuery(parseQuery('viedtālruņi'), samsungItem) === true, 'LV plural viedtālruņi must match viedtālrunis via stem');
+    assert(evaluateQuery(parseQuery('наушников'), ruHeadphones) === true, 'RU genitive наушников must match наушники via stem');
+
+    // -negated and "phrases" must NEVER fuzzy-match or stem
+    assert(evaluateQuery(parseQuery('-samsnug'), samsungItem) === true, 'Negated typo -samsnug must NOT exclude Samsung');
+    assert(evaluateQuery(parseQuery('"samsnug"'), samsungItem) === false, 'Quoted "samsnug" must NOT fuzzy-match Samsung');
+    assert(evaluateQuery(parseQuery('"наушников"'), ruHeadphones) === false, 'Quoted "наушников" must NOT stem-match наушники');
+  });
+
+  test('v1.5.0 Upgraded extractSkus: spaced Apple, numeric slash, Logitech/Bosch/Lenovo/HP & spec rejection', () => {
+    assert(extractSkus('Apple AirPods Pro 3 (MFHP 4 ZM/A)').includes('MFHP4ZM/A'), 'Spaced Apple SKU MFHP 4 ZM/A -> MFHP4ZM/A');
+    assert(extractSkus('Apple MacBook Air MC2L4HX/A 16GB').includes('MC2L4HX/A'), 'Early-digit Apple SKU MC2L4HX/A');
+
+    const ram16 = extractSkus('Kingston ValueRAM 16GB DDR4 KVR32N22S8/16');
+    const ram32 = extractSkus('Kingston ValueRAM 32GB DDR4 KVR32N22S8/32');
+    assert(ram16.includes('KVR32N22S8/16') && !ram16.includes('KVR32N22S8/32'), `Numeric slash SKU /16 failed: ${JSON.stringify(ram16)}`);
+    assert(ram32.includes('KVR32N22S8/32') && ram16[0] !== ram32[0], `Numeric slash SKU /32 must differ from /16: ${JSON.stringify(ram32)}`);
+
+    assert(extractSkus('Philips Airfryer Essential HD9252/90').includes('HD9252/90'), 'Philips slash SKU HD9252/90');
+    assert(extractSkus('Logitech G Pro Wireless 910-005694').includes('910-005694'), 'Logitech SKU 910-005694');
+    assert(extractSkus('Bosch GSR 18V-50 06019G8002').includes('06019G8002'), 'Bosch SKU 06019G8002');
+    assert(extractSkus('Lenovo LOQ 15IRH8 82XV006VPB').includes('82XV006VPB'), 'Lenovo 10-char MTM 82XV006VPB');
+    assert(extractSkus('HP ProBook 450 G10 7N4W2EA#ABB').includes('7N4W2EA#ABB'), 'HP #ABB SKU 7N4W2EA#ABB');
+
+    const rejected = extractSkus('GeForce RTX 4070 192-BIT PCI-E4.0 WI-FI6E');
+    assert(rejected.length === 0, `Spec codes 192-BIT/PCI-E4.0/WI-FI6E must be rejected, got ${JSON.stringify(rejected)}`);
+  });
+
+  test('v1.5.0 specExtractor: 10 profiles, 6 anti-traps, €/unit normalization & nativeUnitPrice', () => {
+    // Anti-trap 1: Enclosure "up to 4TB" must NOT extract storageGb or €/TB
+    const enc = makeItem('Ugreen M.2 NVMe SSD Enclosure up to 4TB USB-C', { price: 24.9 });
+    const encSp = extractSpecs(enc);
+    assert(encSp.storageGb == null && computeUnitPrice(enc, encSp) === null, `Enclosure trap failed: ${JSON.stringify(encSp)}`);
+
+    // Anti-trap 2: HDD ignores 256MB Cache & SATA 6Gb/s
+    const hdd = makeItem('Seagate IronWolf 4TB 256MB Cache SATA 6Gb/s 5400RPM', { price: 112 });
+    const hddSp = extractSpecs(hdd);
+    const hddUp = computeUnitPrice(hdd, hddSp);
+    assert(hddSp.profile === 'storage' && hddSp.storageKind === 'hdd' && hddSp.storageGb === 4000, `HDD parse failed: ${JSON.stringify(hddSp)}`);
+    assert(hddUp && hddUp.unit === 'TB' && hddUp.value === 28, `HDD €/TB failed: ${JSON.stringify(hddUp)}`);
+
+    // Anti-trap 3: NVMe SSD ignores 7450MB/s & 1200TBW
+    const ssd = makeItem('Samsung 990 PRO 2TB NVMe M.2 7450MB/s 1200TBW', { price: 160 });
+    const ssdSp = extractSpecs(ssd);
+    const ssdUp = computeUnitPrice(ssd, ssdSp);
+    assert(ssdSp.profile === 'storage' && ssdSp.storageGb === 2000 && ssdSp.interfaceType === 'NVMe', `SSD parse failed: ${JSON.stringify(ssdSp)}`);
+    assert(ssdUp && ssdUp.unit === 'TB' && ssdUp.value === 80, `SSD €/TB failed: ${JSON.stringify(ssdUp)}`);
+
+    // Anti-trap 4: Composite device (laptop) must NEVER compute €/GB unitPrice
+    const lap = makeItem('Lenovo IdeaPad Slim 5 16GB / 512GB SSD 15.6"', { price: 699 });
+    const lapSp = extractSpecs(lap);
+    assert(lapSp.profile === 'composite' && lapSp.ramGb === 16 && lapSp.storageGb === 512, `Composite parse failed: ${JSON.stringify(lapSp)}`);
+    assert(computeUnitPrice(lap, lapSp) === null, 'Composite device must return unitPrice: null');
+
+    // Anti-trap 5: RAM kit total 32GB (2x16GB) -> 32, NOT 64
+    const ram = makeItem('Kingston FURY Beast 32GB (2x16GB) DDR5 6000MHz CL30', { price: 128 });
+    const ramSp = extractSpecs(ram);
+    const ramUp = computeUnitPrice(ram, ramSp);
+    assert(ramSp.profile === 'ram' && ramSp.ramGb === 32 && ramSp.kitCount === 2 && ramSp.ddr === 'DDR5' && ramSp.speedMhz === 6000 && ramSp.cl === 30, `RAM parse failed: ${JSON.stringify(ramSp)}`);
+    assert(ramUp && ramUp.unit === 'GB' && ramUp.value === 4, `RAM €/GB failed: ${JSON.stringify(ramUp)}`);
+
+    // Anti-trap 6: FMCG multipack 3L (2x1.5L) -> 3.0L, NOT 6.0L
+    const fmcg = makeItem('Ariel Color Gel 3L (2x1.5L)', { price: 15 });
+    const fmcgSp = extractSpecs(fmcg);
+    const fmcgUp = computeUnitPrice(fmcg, fmcgSp);
+    assert(fmcgSp.profile === 'fmcg' && fmcgSp.volumeL === 3, `FMCG parse failed: ${JSON.stringify(fmcgSp)}`);
+    assert(fmcgUp && fmcgUp.unit === 'L' && fmcgUp.value === 5, `FMCG €/L failed: ${JSON.stringify(fmcgUp)}`);
+
+    // Additional profiles: GPU, CPU, Display, PSU, Battery + nativeUnitPrice pass-through
+    const gpuSp = extractSpecs(makeItem('ASUS GeForce RTX 4070 Ti 12GB OC', { price: 820 }));
+    assert(gpuSp.profile === 'gpu' && gpuSp.vramGb === 12 && gpuSp.oc === true, `GPU profile failed: ${JSON.stringify(gpuSp)}`);
+
+    const cpuSp = extractSpecs(makeItem('AMD Ryzen 7 7800X3D 8-Core Box', { price: 389 }));
+    assert(cpuSp.profile === 'cpu' && cpuSp.cores === 8 && cpuSp.packaging === 'box', `CPU profile failed: ${JSON.stringify(cpuSp)}`);
+
+    const dispSp = extractSpecs(makeItem('LG UltraGear 27" 144Hz IPS QHD Monitor', { price: 249 }));
+    assert(dispSp.profile === 'display' && dispSp.diagonalInch === 27 && dispSp.refreshHz === 144 && dispSp.panelType === 'IPS' && dispSp.resTier === 'QHD', `Display profile failed: ${JSON.stringify(dispSp)}`);
+
+    const psu = makeItem('Corsair RM850x 850W 80+ Gold PSU', { price: 136 });
+    const psuSp = extractSpecs(psu);
+    const psuUp = computeUnitPrice(psu, psuSp);
+    assert(psuSp.profile === 'psu' && psuSp.watts === 850 && psuUp && psuUp.unit === '100W' && psuUp.value === 16, `PSU profile failed: ${JSON.stringify({ psuSp, psuUp })}`);
+
+    const bat = makeItem('Anker Power Bank 20000mAh USB-C', { price: 37 });
+    const batSp = extractSpecs(bat);
+    const batUp = computeUnitPrice(bat, batSp);
+    assert(batSp.profile === 'battery' && batSp.wh === 74 && batUp && batUp.unit === '10Wh' && batUp.value === 5, `Battery profile failed: ${JSON.stringify({ batSp, batUp })}`);
+
+    const nativeItem = makeItem('Lavazza Oro 1kg', { price: 12.5, nativeUnitPrice: { value: 12.5, unit: 'kg', raw: '12,50 €/kg' } });
+    const nativeUp = computeUnitPrice(nativeItem, extractSpecs(nativeItem));
+    assert(nativeUp && nativeUp.source === 'native' && nativeUp.value === 12.5 && nativeUp.unit === 'kg', `nativeUnitPrice failed: ${JSON.stringify(nativeUp)}`);
+  });
+
+  test('v1.5.0 Baymard cross-filtering buildFacetGroups & matchesSelectedFacets (OR within, AND across, own-group exclusion)', () => {
+    const rawList = [
+      makeItem('Kingston 16GB DDR4 3200MHz CL16', { id: 'f1', price: 45 }),
+      makeItem('Kingston 32GB DDR4 3200MHz CL16', { id: 'f2', price: 79 }),
+      makeItem('Kingston 16GB DDR5 5600MHz CL36', { id: 'f3', price: 65 }),
+      makeItem('Kingston 32GB DDR5 6000MHz CL30', { id: 'f4', price: 119 }),
+      makeItem('Corsair 32GB DDR5 6000MHz CL36', { id: 'f5', price: 125 }),
+    ];
+    for (const it of rawList) it._specs = extractSpecs(it);
+
+    // OR within group (16GB | 32GB matches all 5)
+    const orSel = { ram: new Set(['16GB', '32GB']) };
+    assert(rawList.filter((it) => matchesSelectedFacets(it, orSel)).length === 5, 'OR within group should match both 16GB and 32GB');
+
+    // AND across groups (DDR5 AND 32GB -> 2 items)
+    const andSel = { ddr: new Set(['DDR5']), ram: new Set(['32GB']) };
+    const andMatches = rawList.filter((it) => matchesSelectedFacets(it, andSel));
+    assert(andMatches.length === 2 && andMatches.every((it) => it._specs.ddr === 'DDR5' && it._specs.ramGb === 32), `AND across groups failed: len=${andMatches.length}`);
+
+    // Own-group exclusion: with ddr=DDR5 active, ddr group STILL reports DDR4 count=2 while ram group counts reflect DDR5 only (16GB=1, 32GB=2)
+    const groups = buildFacetGroups(rawList, { ddr: new Set(['DDR5']) });
+    const ddrGroup = groups.find((g) => g.key === 'ddr');
+    const ramGroup = groups.find((g) => g.key === 'ram');
+    assert(ddrGroup && ramGroup, `Expected ddr and ram facet groups, got ${JSON.stringify(groups.map((g) => g.key))}`);
+    const ddr4Opt = ddrGroup.options.find((o) => o.value === 'DDR4');
+    const ddr5Opt = ddrGroup.options.find((o) => o.value === 'DDR5');
+    assert(ddr4Opt && ddr4Opt.count === 2 && ddr4Opt.selected === false, `Own-group exclusion failed for DDR4: ${JSON.stringify(ddr4Opt)}`);
+    assert(ddr5Opt && ddr5Opt.count === 3 && ddr5Opt.selected === true, `DDR5 option failed: ${JSON.stringify(ddr5Opt)}`);
+    const ram16Opt = ramGroup.options.find((o) => o.value === '16GB');
+    const ram32Opt = ramGroup.options.find((o) => o.value === '32GB');
+    assert(ram16Opt?.count === 1 && ram32Opt?.count === 2, `Cross-filtered RAM counts wrong: 16GB=${ram16Opt?.count}, 32GB=${ram32Opt?.count}`);
+  });
+
+  test('v1.5.0 entityResolver: normalizeSku (entity vs history), 12-row checkVariantVeto & groupItemsByModel', () => {
+    // Two-level SKU normalization
+    const apEu1 = normalizeSku('MTP03PX/A', 'composite');
+    const apEu2 = normalizeSku('MTP03HX/A', 'composite');
+    const apUs = normalizeSku('MTP03LL/A', 'composite');
+    const mbEu1 = normalizeSku('MRX33HX/A', 'laptop');
+    const mbEu2 = normalizeSku('MRX33ZD/A', 'laptop');
+    assert(apEu1.entitySkuKey === 'MTP03' && apEu1.entitySkuKey === apEu2.entitySkuKey, 'Apple EU iPhone SKUs should fold to base entitySkuKey');
+    assert(apUs.entitySkuKey === 'MTP03LL/A' && apUs.historySkuKey === 'MTP03LL/A', 'Apple LL/A must NEVER fold into EU');
+    assert(mbEu1.entitySkuKey === 'MRX33HX/A' && mbEu1.entitySkuKey !== mbEu2.entitySkuKey, 'Apple MacBook EU regions must NOT fold (KB layout)');
+
+    const samG = normalizeSku('SM-S921BZKGEUE');
+    const samD = normalizeSku('SM-S921BZKDEUE');
+    assert(samG.entitySkuKey === 'SM-S921BZKG' && samG.historySkuKey === 'SM-S921B*G', `Samsung S921G norm failed: ${JSON.stringify(samG)}`);
+    assert(samD.entitySkuKey === 'SM-S921BZKD' && samG.entitySkuKey !== samD.entitySkuKey && samG.historySkuKey !== samD.historySkuKey, 'Samsung storage letters G vs D must stay distinct');
+
+    const ssdNoHs = normalizeSku('MZ-V9P2T0BW');
+    const ssdHs = normalizeSku('MZ-V9P2T0CW');
+    assert(ssdNoHs.entitySkuKey === 'MZ-V9P2T0B' && ssdHs.entitySkuKey === 'MZ-V9P2T0C', 'Samsung SSD B vs C heatsink variants must stay distinct');
+
+    const furyB = normalizeSku('KF560C36BBE-16');
+    const furyW = normalizeSku('KF560C36BWE-16');
+    assert(furyB.entitySkuKey !== furyW.entitySkuKey && furyB.historySkuKey === furyW.historySkuKey, 'Kingston FURY B/W keeps distinct entitySkuKey, shared historySkuKey');
+
+    assert(normalizeSku('27GP850-B.AEU').entitySkuKey === '27GP850-B', 'LG monitor .AEU suffix should fold cleanly');
+
+    // 12-row Hard Variant Veto Matrix
+    const ip15a = makeItem('Apple iPhone 15 128GB Black MTP03PX/A', { id: 'ip1', shop: 'dateks.lv', price: 689 });
+    const ip15b = makeItem('Apple iPhone 15 128GB Black MTP03HX/A', { id: 'ip2', shop: '1a.lv', price: 699 });
+    const ip15Used = makeItem('Apple iPhone 15 128GB Black MTP03PX/A', { id: 'ip3', shop: 'banknote.lv', price: 520, isUsed: true });
+    const ip15_256 = makeItem('Apple iPhone 15 256GB Black MTP03PX/A', { id: 'ip4', shop: '220.lv', price: 799 });
+    const ip15Pro = makeItem('Apple iPhone 15 Pro 128GB Black', { id: 'ip5', price: 999 });
+    const ip15Us = makeItem('Apple iPhone 15 128GB Black MTP03LL/A', { id: 'ip6', price: 680 });
+
+    assert(checkVariantVeto(ip15a, ip15b).veto === false, 'Same EU iPhone 15 128GB variants should NOT veto');
+    assert(checkVariantVeto(ip15a, ip15Used).reason === 'condition', 'Used vs new must veto (condition)');
+    assert(checkVariantVeto(ip15a, ip15_256).reason === 'storage', '128GB vs 256GB must veto (storage)');
+    assert(checkVariantVeto(ip15a, ip15Pro).reason === 'model_tier', 'iPhone 15 vs Pro must veto (model_tier)');
+    assert(checkVariantVeto(ip15a, ip15Us).reason === 'region_sim', 'EU vs LL/A must veto (region_sim)');
+    assert(checkVariantVeto(makeItem('Kingston 16GB DDR5 6000MHz CL30'), makeItem('Kingston 16GB DDR5 6000MHz CL36')).reason === 'ram_cl', 'CL30 vs CL36 must veto');
+    assert(checkVariantVeto(makeItem('Kingston 32GB (2x16GB) DDR5 RGB'), makeItem('Kingston 32GB (2x16GB) DDR5')).reason === 'rgb', 'RGB vs non-RGB RAM must veto');
+    assert(checkVariantVeto(makeItem('ASUS RTX 4070 12GB OC'), makeItem('ASUS RTX 4070 12GB')).reason === 'gpu_oc', 'OC vs non-OC GPU must veto');
+    assert(checkVariantVeto(makeItem('LG 27" IPS Monitor'), makeItem('LG 32" IPS Monitor')).reason === 'diagonal', '27" vs 32" must veto');
+    assert(checkVariantVeto(makeItem('Apple iPad Air 11" Wi-Fi 128GB'), makeItem('Apple iPad Air 11" 5G 128GB')).reason === 'cellular', 'Wi-Fi vs 5G tablet must veto');
+    assert(checkVariantVeto(makeItem('AMD Ryzen 7 7800X3D Box'), makeItem('AMD Ryzen 7 7800X3D Tray')).reason === 'packaging', 'Box vs Tray CPU must veto');
+    assert(checkVariantVeto(makeItem('Samsung 990 PRO 2TB SSD'), makeItem('Samsung 990 PRO 2TB Heatsink SSD')).reason === 'heatsink', 'Heatsink vs bare SSD must veto');
+    assert(checkVariantVeto(makeItem('Lenovo LOQ 82XV006VPB'), makeItem('Lenovo LOQ 82XV006VLT')).reason === 'kb_layout', 'Lenovo MTM region suffix must veto (kb_layout)');
+    assert(checkVariantVeto(makeItem('Philips Hue 1-pack', { price: 45 }), makeItem('Philips Hue 2-pack', { price: 79 })).reason === 'pack_qty', '1-pack vs 2-pack must veto');
+    assert(checkVariantVeto(makeItem('Apple iPhone 15 128GB Black', { price: 689 }), makeItem('Apple iPhone 15 128GB Pink', { price: 689 })).reason === 'color_no_sku', 'Different colors without SKU must veto');
+    assert(checkVariantVeto(makeItem('Apple iPhone 15 128GB Black MTP03PX/A', { price: 100 }), makeItem('Apple iPhone 15 128GB Black MTP03HX/A', { price: 699 })).reason === 'price_ratio', 'Extreme price ratio > 2.8x must veto');
+
+    // groupItemsByModel merges 3 clean EU offers while isolating used & 256GB
+    const ip15c = makeItem('Apple iPhone 15 128GB Black MTP03ZD/A', { id: 'ip7', shop: 'euronics.lv', price: 719 });
+    const grouped = groupItemsByModel([ip15a, ip15b, ip15c, ip15Used, ip15_256]);
+    assert(grouped.length === 3, `Expected 3 model groups (EU 128GB + used + 256GB), got ${grouped.length}`);
+    const anchor = grouped.find((g) => g._modelOffers && g._modelOffers.length === 3);
+    assert(anchor && anchor._modelShopCount === 3 && anchor._modelPriceMin === 689 && anchor._modelPriceMax === 719, `Model anchor metadata wrong: ${JSON.stringify(anchor?._modelPriceMax)}`);
+  });
+
+  test('v1.5.0 Two-pass Accessory Classifier v4 on all 5 poisonous classes', () => {
+    // 1. Explicit accessory / consumable searches: usb-c kabelis, termopasta, microsd 64gb
+    const cablePipe = applyPipeline([makeItem('Ugreen USB-C kabelis 2m 100W', { id: 'c1', price: 9.9, category: 'Kabeļi' })], {
+      baseQuery: 'usb-c kabelis',
+      hideAccessories: true,
+      blacklistedShops: [],
+    });
+    assert(cablePipe.items.length === 1, 'Explicit "usb-c kabelis" search must keep USB-C cables');
+
+    const pastePipe = applyPipeline([makeItem('Arctic MX-6 Termopasta 4g', { id: 'tp1', price: 6.5, category: 'Aksesuāri' })], {
+      baseQuery: 'termopasta',
+      hideAccessories: true,
+      blacklistedShops: [],
+    });
+    assert(pastePipe.items.length === 1, 'Explicit "termopasta" search must keep thermal paste');
+
+    const sdPipe = applyPipeline([makeItem('SanDisk Ultra microSDXC 64GB A1 + Adapter', { id: 'sd1', price: 8.9 })], {
+      baseQuery: 'microsd 64gb',
+      hideAccessories: true,
+      blacklistedShops: [],
+    });
+    assert(sdPipe.items.length === 1, 'Explicit "microsd 64gb" search must keep microSD cards');
+
+    // 2. Bimodal legitimate cheap vs luxury cohorts: tējkanna & pulkstenis
+    const kettles = [
+      ...Array.from({ length: 5 }, (_, i) => makeItem(`Esperanza Elektriskā tējkanna 1.7L #${i}`, { id: `kt_lo_${i}`, price: 12 + i, category: 'Tējkannas' })),
+      ...Array.from({ length: 5 }, (_, i) => makeItem(`Smeg KLF03 Retro tējkanna 1.7L #${i}`, { id: `kt_hi_${i}`, price: 185 + i * 5, category: 'Tējkannas' })),
+    ];
+    const kettlePipe = applyPipeline(kettles, { baseQuery: 'tējkanna', hideAccessories: true, blacklistedShops: [] });
+    assert(kettlePipe.items.length === 10, `Cheap genuine kettles must NOT be flagged as bimodal accessories, kept ${kettlePipe.items.length}/10`);
+
+    const watches = [
+      ...Array.from({ length: 5 }, (_, i) => makeItem(`Casio Classic F-91W rokas pulkstenis #${i}`, { id: `w_lo_${i}`, price: 22 + i * 2, category: 'Pulksteņi' })),
+      ...Array.from({ length: 5 }, (_, i) => makeItem(`Garmin Fenix 8 AMOLED pulkstenis #${i}`, { id: `w_hi_${i}`, price: 650 + i * 20, category: 'Pulksteņi' })),
+    ];
+    const watchPipe = applyPipeline(watches, { baseQuery: 'pulkstenis', hideAccessories: true, blacklistedShops: [] });
+    assert(watchPipe.items.length === 10, `Cheap genuine Casio watches must NOT be flagged as bimodal accessories, kept ${watchPipe.items.length}/10`);
+
+    // 3. Explicit spare-part searches: akumulators & filtrs
+    const batPipe = applyPipeline([makeItem('Makita BL1850B 18V 5.0Ah akumulators', { id: 'mk1', price: 69, category: 'Rezerves daļas' })], {
+      baseQuery: 'makita akumulators',
+      hideAccessories: true,
+      blacklistedShops: [],
+    });
+    assert(batPipe.items.length === 1, 'Explicit "akumulators" search must keep batteries');
+
+    const fltPipe = applyPipeline([makeItem('HEPA filtrs priekš Dyson V11', { id: 'dy1', price: 18, category: 'Piederumi' })], {
+      baseQuery: 'dyson filtrs',
+      hideAccessories: true,
+      blacklistedShops: [],
+    });
+    assert(fltPipe.items.length === 1, 'Explicit "filtrs" search must keep replacement filters even with preposition "priekš"');
+
+    // 4. Main-product bundle with gift accessory vs standalone accessory
+    const s25Cohort = [
+      makeItem('Samsung Galaxy S25 256GB + silikona vāciņš dāvanā', { id: 's25_bundle', price: 799, category: 'Viedtālruņi' }),
+      makeItem('Samsung Galaxy S25 256GB Navy', { id: 's25_a', price: 789, category: 'Viedtālruņi' }),
+      makeItem('Samsung Galaxy S25 256GB Silver', { id: 's25_b', price: 795, category: 'Viedtālruņi' }),
+      makeItem('Silikona vāciņš Samsung Galaxy S25 Melns', { id: 's25_case1', price: 12.9, category: 'Vāciņi' }),
+      makeItem('Spigen Ultra Hybrid Case for Samsung Galaxy S25', { id: 's25_case2', price: 19.9, category: 'Vāciņi' }),
+      makeItem('Aizsargstikls Samsung Galaxy S25 9H', { id: 's25_glass', price: 8.5, category: 'Aizsargstikli' }),
+    ];
+    const s25Pipe = applyPipeline(s25Cohort, { baseQuery: 'samsung s25', hideAccessories: true, blacklistedShops: [] });
+    assert(s25Pipe.items.some((it) => it.id === 's25_bundle'), 'Main-product bundle (+ vāciņš dāvanā) must be KEPT');
+    assert(!s25Pipe.items.some((it) => it.id === 's25_case1' || it.id === 's25_case2' || it.id === 's25_glass'), 'Standalone S25 cases/glass must be HIDDEN');
+
+    // 5. Exempted AirPods Pro 3 with MagSafe Charging Case vs Spigen Cover
+    const apCohort = [
+      makeItem('Apple AirPods Pro 3 with MagSafe Charging Case (USB-C)', { id: 'ap_real', price: 279, category: 'Piederumi « Telefoni' }),
+      makeItem('Apple AirPods Pro 3 White MFHP4ZM/A', { id: 'ap_real2', price: 275, category: 'Austiņas' }),
+      makeItem('Apple AirPods Pro 3 USB-C', { id: 'ap_real3', price: 285, category: 'Austiņas' }),
+      makeItem('Spigen Rugged Armor Cover for AirPods Pro 3 Charging Case', { id: 'ap_spigen', price: 22.9, category: 'Vāciņi' }),
+      makeItem('Silicone Case Cover for AirPods Pro 3 Charging Case', { id: 'ap_sil', price: 9.9, category: 'Vāciņi' }),
+      makeItem('Elago Protective Case for AirPods Pro 3', { id: 'ap_elago', price: 14.9, category: 'Vāciņi' }),
+    ];
+    const apPipe = applyPipeline(apCohort, { baseQuery: 'airpods pro 3', hideAccessories: true, blacklistedShops: [] });
+    assert(apPipe.items.some((it) => it.id === 'ap_real'), 'Genuine AirPods Pro 3 with MagSafe Charging Case must be KEPT');
+    assert(!apPipe.items.some((it) => it.id === 'ap_spigen' || it.id === 'ap_sil'), 'Spigen/Silicone Cover for AirPods Pro 3 must be HIDDEN');
+  });
+
+  test('v1.5.0 applyPipeline: sortBy unit_price_asc, selectedFacets & groupByModel end-to-end', () => {
+    const items = [
+      makeItem('Samsung 990 PRO 2TB NVMe M.2 SSD MZ-V9P2T0BW', { id: 's1', shop: 'dateks.lv', price: 140 }),
+      makeItem('Samsung 990 PRO 2TB NVMe M.2 SSD MZ-V9P2T0B/EU', { id: 's2', shop: '1a.lv', price: 155 }),
+      makeItem('Kingston NV3 1TB NVMe M.2 SSD SNV3S/1000G', { id: 's3', shop: 'rdveikals.lv', price: 90 }),
+      makeItem('Crucial MX500 2TB SATA SSD CT2000MX500SSD1', { id: 's4', shop: 'euronics.lv', price: 130 }),
+      makeItem('WD Black SN850X 500GB NVMe M.2 SSD', { id: 's5', shop: '220.lv', price: 60 }),
+      makeItem('Ugreen M.2 NVMe Enclosure up to 4TB USB-C', { id: 's6', shop: 'aio.lv', price: 25 }),
+    ];
+
+    // 1. unit_price_asc puts 65 €/TB (s4) < 70 €/TB (s1) < 77.5 €/TB (s2) < 90 €/TB (s3) < 120 €/TB (s5) < null (s6)
+    const upRes = applyPipeline(items, { sortBy: 'unit_price_asc', blacklistedShops: [] });
+    assert(
+      upRes.items.map((it) => it.id).join(',') === 's4,s1,s2,s3,s5,s6',
+      `Expected unit_price_asc order s4,s1,s2,s3,s5,s6, got ${upRes.items.map((it) => `${it.id}(${it._unitPrice?.label || 'null'})`).join(',')}`
+    );
+    assert(upRes.stats.unitPricedCount === 5, `Expected unitPricedCount=5, got ${upRes.stats.unitPricedCount}`);
+
+    // 2. selectedFacets + groupByModel together
+    const comboRes = applyPipeline(items, {
+      sortBy: 'unit_price_asc',
+      selectedFacets: { interface: new Set(['NVMe']) },
+      groupByModel: true,
+      blacklistedShops: [],
+    });
+    assert(comboRes.stats.facetFilteredCount === 2, `Expected 2 non-NVMe items filtered (SATA + Enclosure), got ${comboRes.stats.facetFilteredCount}`);
+    assert(comboRes.stats.groupedCount === 1, `Expected 1 merged Samsung 990 PRO 2TB offer, got ${comboRes.stats.groupedCount}`);
+    assert(comboRes.items.length === 3, `Expected 3 visible anchors after NVMe facet + model grouping, got ${comboRes.items.length}`);
+    const groupedAnchor = comboRes.items.find((it) => it.id === 's1');
+    assert(
+      groupedAnchor &&
+        groupedAnchor._modelOffers?.length === 2 &&
+        groupedAnchor._modelShopCount === 2 &&
+        groupedAnchor._modelPriceMin === 140 &&
+        groupedAnchor._modelPriceMax === 155,
+      `Grouped anchor invalid: ${JSON.stringify(groupedAnchor?._modelOffers?.length)}`
+    );
+    // Baymard cross-filtering: SATA option still appears with count 1 in interface facet group!
+    const ifaceGroup = comboRes.facetGroups.find((g) => g.key === 'interface');
+    assert(ifaceGroup && ifaceGroup.options.some((o) => o.value === 'SATA' && o.count === 1), `Cross-filtered SATA count missing: ${JSON.stringify(ifaceGroup)}`);
+  });
+
+  test('v1.5.0 Audit regression guards: 1x16GB RAM €/GB, SODIMM Laptop, stale facets, all-accessory page 1, nativeUnitPrice delivery & maxPerShop+groupByModel', () => {
+    // RedTeam-6: 16 GB (1 x 16 GB) - 5600 MHz - C40 must NOT be ramAmbiguous, extracts CL40 & €/GB
+    const ram220 = makeItem('Operatīvā atmiņa (RAM) Kingston Fury Beast DDR5 16 GB (1 x 16 GB) - 5600 MHz - C40', { id: 'r220', price: 327.73 });
+    const ram220Specs = extractSpecs(ram220);
+    assert(ram220Specs.profile === 'ram' && ram220Specs.ramGb === 16 && !ram220Specs.ramAmbiguous && ram220Specs.cl === 40, `1x16GB RAM parse failed: ${JSON.stringify(ram220Specs)}`);
+    const ram220Up = computeUnitPrice(ram220, ram220Specs);
+    assert(ram220Up && Math.abs(ram220Up.value - 20.48) < 0.02, `1x16GB €/GB failed: ${JSON.stringify(ram220Up)}`);
+
+    // P2-1 & P2-5: SODIMM Laptop -> ram, NVMe SSD PS5 -> storage, Core i7-14700K -> cpu, MacBook 64GB 512GB -> 64 RAM / 512 Storage
+    assert(extractSpecs(makeItem('Kingston FURY Impact 16GB DDR5-6000 SODIMM Laptop')).profile === 'ram', 'SODIMM Laptop must be ram profile');
+    assert(extractSpecs(makeItem('WD Black SN850P 2TB NVMe SSD PS5')).profile === 'storage', 'NVMe SSD PS5 must be storage profile');
+    assert(extractSpecs(makeItem('Sony PlayStation 5 Slim 1TB SSD PS5')).profile === 'composite', 'PlayStation 5 console with 1TB SSD must remain composite');
+    assert(extractSpecs(makeItem('Intel Core i7-14700K Box')).profile === 'cpu', 'Intel Core i7-14700K Box must be cpu profile');
+    const mb64 = extractSpecs(makeItem('Apple MacBook Pro 14 M4 Max 64GB 512GB'));
+    assert(mb64.ramGb === 64 && mb64.storageGb === 512, `MacBook 64GB 512GB misassigned: ${JSON.stringify(mb64)}`);
+    const ipMax = extractSpecs(makeItem('Apple iPhone 17 Pro Max 256GB Desert Titanium'));
+    assert(ipMax.storageGb === 256, `iPhone 17 Pro Max 256GB must not trigger UPTO max guard: ${JSON.stringify(ipMax)}`);
+
+    // P1-4: Stale selectedFacets on empty/mismatched items keeps active facet visible in sidebar so user can clear it
+    const staleFacets = buildFacetGroups([makeItem('Samsung 990 PRO 2TB NVMe SSD', { id: 'st1', price: 140 })], { ddr: new Set(['DDR5']) });
+    assert(staleFacets.length === 1 && staleFacets[0].key === 'ddr' && staleFacets[0].options[0].selected === true, `Stale facet must stay visible: ${JSON.stringify(staleFacets)}`);
+
+    // P1-5: All-accessory page 1 (n>=6, no bimodal phones yet, uniform Piederumi category) catches soft stopwords
+    const allAccPage = Array.from({ length: 8 }, (_, i) =>
+      makeItem(`USB-C kabelis 2m #${i}`, { id: `acc_p1_${i}`, price: 6 + i, category: 'Piederumi' })
+    );
+    const accP1Pipe = applyPipeline(allAccPage, { baseQuery: 'iphone 17', hideAccessories: true, blacklistedShops: [] });
+    assert(accP1Pipe.items.length === 0, `All-accessory page 1 cables must be hidden, leaked ${accP1Pipe.items.length}`);
+
+    // P1-6: nativeUnitPrice scales with includeDeliveryInPrice
+    const natItem = makeItem('Kafija 1kg', { id: 'nat1', price: 12, deliveryCost: 4, nativeUnitPrice: { value: 12, unit: 'kg', raw: '12,00 €/kg' } });
+    const natPipe = applyPipeline([natItem], { includeDeliveryInPrice: true, blacklistedShops: [] });
+    assert(natPipe.items[0]._unitPrice?.value === 16, `nativeUnitPrice must scale with delivery (16 €/kg), got ${natPipe.items[0]._unitPrice?.value}`);
+
+    // P1-3: groupByModel + maxPerShop=1 must NOT trap multi-shop models from competing shops inside _shopExtras
+    const mItems = [
+      makeItem('Samsung 990 PRO 2TB NVMe SSD MZ-V9P2T0BW', { id: 'm1a', shop: 'dateks.lv', price: 140 }),
+      makeItem('Samsung 990 PRO 2TB NVMe SSD MZ-V9P2T0B/EU', { id: 'm1b', shop: '1a.lv', price: 145 }),
+      makeItem('Samsung 990 PRO 1TB NVMe SSD MZ-V9P1T0BW', { id: 'm2a', shop: 'dateks.lv', price: 95 }),
+      makeItem('Samsung 990 PRO 1TB NVMe SSD MZ-V9P1T0B/EU', { id: 'm2b', shop: 'euronics.lv', price: 99 }),
+    ];
+    const mPipe = applyPipeline(mItems, { groupByModel: true, maxPerShop: 1, blacklistedShops: [] });
+    assert(mPipe.items.length === 2, `Multi-shop model groups must not be collapsed into _shopExtras, got ${mPipe.items.length}`);
+
+    // P2-6: Transitive null-anchor veto prevents 128GB & 256GB merging through a short-SKU anchor
+    const shortS = makeItem('Samsung Galaxy S24 SM-S921B', { id: 'ts0', price: 650, skus: ['SM-S921B'] });
+    const s128 = makeItem('Samsung Galaxy S24 128GB SM-S921B', { id: 'ts1', price: 660, skus: ['SM-S921B'] });
+    const s256 = makeItem('Samsung Galaxy S24 256GB SM-S921B', { id: 'ts2', price: 720, skus: ['SM-S921B'] });
+    const tGrouped = groupItemsByModel([shortS, s128, s256]);
+    assert(tGrouped.length === 2, `128GB and 256GB must not merge transitively via null-capacity anchor, got ${tGrouped.length}`);
   });
 
   const passed = results.filter((r) => r.pass).length;

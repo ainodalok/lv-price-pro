@@ -10,6 +10,7 @@ import {
   SPACE_COLLAPSE_CYRILLIC_RAW,
   SPACE_COLLAPSE_UNITS,
 } from './constants.js';
+import { isFuzzySafePair, isOsaLe1, repairMixedScript, stemToken } from './stemmer.js';
 import {
   canonicalizeSynonym,
   cleanNonDecimalDots,
@@ -177,7 +178,7 @@ export function isSafeRegexPattern(pattern) {
  */
 function lexQuery(raw) {
   const tokens = [];
-  const src = String(raw || '').trim().slice(0, MAX_QUERY_LEN);
+  const src = repairMixedScript(String(raw || '').trim().slice(0, MAX_QUERY_LEN));
   let i = 0;
 
   while (i < src.length) {
@@ -772,7 +773,17 @@ function compileLeaf(tok, allowRegex, warnings) {
     // Ignore pure punctuation tokens (bare "-", "+", "/", "&") so they never wipe out 100% of results!
     if (!compact && parts.length === 0) return null;
 
-    return { type: 'WORD', value: compoundCyr, compact, parts, raw: tok.raw || tok.value };
+    // Pre-diacritic stem for LV/RU morphological matching on single alpha words
+    const rawSingle = String(tok.value || '').replace(
+      /^[^a-zA-ZāčēģīķļņšūžĀČĒĢĪĶĻŅŠŪŽа-яА-ЯёЁ0-9]+|[^a-zA-ZāčēģīķļņšūžĀČĒĢĪĶĻŅŠŪŽа-яА-ЯёЁ0-9]+$/g,
+      ''
+    );
+    const stem =
+      rawSingle.length >= 4 && !/\d/.test(rawSingle) && !/[\s/\\-]/.test(rawSingle)
+        ? stemToken(rawSingle)
+        : '';
+
+    return { type: 'WORD', value: compoundCyr, compact, parts, stem, raw: tok.raw || tok.value };
   }
 
   if (tok.type === 'UNIT_WORD') {
@@ -853,15 +864,29 @@ function evalNode(node, item, price, inNot) {
       if (node.parts.length > 1 && !isAlphaVersionCompound) {
         if (node.parts.every((p) => idx.tokens.has(p))) return true;
       }
-      // For negated terms (-pro, -mini, -lite), avoid loose prefix/substring over-matching
+      // For negated terms (-pro, -mini, -lite), avoid loose prefix/stem/fuzzy over-matching
       // so -pro never kills "Procesors" and -mini never kills "Alumīnija"!
-      if (!inNot && node.compact.length >= 3 && !/^\d+(?:\.\d+)?$/.test(node.compact)) {
-        for (const t of idx.tokens) {
-          if (t.startsWith(node.compact)) return true;
+      if (!inNot) {
+        if (node.compact.length >= 3 && !/^\d+(?:\.\d+)?$/.test(node.compact)) {
+          for (const t of idx.tokens) {
+            if (t.startsWith(node.compact)) return true;
+          }
+          // Fallback substring ONLY for model-like codes containing a digit (e.g. "s921b" in "sms921b")
+          if (node.compact.length >= 4 && /\d/.test(node.compact) && idx.phraseText.includes(node.compact)) {
+            return true;
+          }
         }
-        // Fallback substring ONLY for model-like codes containing a digit (e.g. "s921b" in "sms921b")
-        if (node.compact.length >= 4 && /\d/.test(node.compact) && idx.phraseText.includes(node.compact)) {
+        // Pre-diacritic LV/RU stem match (never inside NOT or PHRASE)
+        if (node.stem && node.stem.length >= 3 && idx.stems && idx.stems.has(node.stem)) {
           return true;
+        }
+        // Guarded O(L) OSA <= 1 typo match (len >= 5, no digits, brand-safe)
+        if (node.compact.length >= 5 && !/\d/.test(node.compact)) {
+          for (const t of idx.tokens) {
+            if (isFuzzySafePair(node.compact, t) && isOsaLe1(node.compact, t)) {
+              return true;
+            }
+          }
         }
       }
       return false;

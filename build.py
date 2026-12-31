@@ -19,15 +19,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 # Mozilla AMO enforces a strict 45-char limit on manifest.json "name"
 EXTENSION_NAME = "LV Price Pro — Salidzini & KurPirkt"
 assert len(EXTENSION_NAME) <= 45, f"Name too long ({len(EXTENSION_NAME)} > 45)"
 # Chrome Web Store enforces a strict 132-char limit on manifest.json "description"
 EXTENSION_DESCRIPTION = (
-    "Удобный UI, Google-операторы поиска, честная цена с доставкой, PTAC и "
-    "гистограмма цен для salidzini.lv и kurpirkt.lv."
+    "Удобный UI, фасеты, группировка, Google-операторы, честная цена с доставкой, "
+    "PTAC и гистограмма для salidzini.lv и kurpirkt.lv."
 )
 assert len(EXTENSION_DESCRIPTION) <= 132, f"Description too long ({len(EXTENSION_DESCRIPTION)} > 132)"
 
@@ -46,7 +46,7 @@ USERSCRIPT_HEADER = f"""// ==UserScript==
 // @name         {EXTENSION_NAME}
 // @namespace    https://github.com/ainodalok/lv-price-pro
 // @version      {VERSION}
-// @description  Smart filter, custom shop hiding, Google-style search operators, honest price with delivery, PTAC checks, price histogram & hover-zoom for salidzini.lv and kurpirkt.lv.
+// @description  Smart filter, spec facets, SKU grouping, custom shop hiding, Google-style search operators, honest price with delivery, PTAC checks, price histogram & hover-zoom for salidzini.lv and kurpirkt.lv.
 // @author       ainodalok
 // @updateURL    {USERSCRIPT_META_URL}
 // @downloadURL  {USERSCRIPT_DOWNLOAD_URL}

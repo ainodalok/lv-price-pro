@@ -124,7 +124,8 @@ function hasBlockingModalOpen(shadow) {
 /**
  * Bind capture-phase global power keyboard shortcuts (RU/LV/EN layout-independent via e.code):
  * - Escape: close modals/drawer/help/blur input/clear row focus
- * - /: focus search/filter input (capture beats Firefox Quick Find)
+ * - Dual Ctrl+F / Cmd+F (results page): 1st press focuses LVPP filter (>2500ms); 2nd press opens native Find
+ * - /: focus search/filter input (capture beats Firefox Quick Find + 60ms one-shot beforeinput guard)
  * - ? (Shift+Slash or e.key === '?'): toggle operator help panel
  * - Shift+O: toggle Original site / LV Price Pro overlay
  * - On results page (when no modal open): j/k move row focus, o/Enter open, p pin, x hide shop for session
@@ -134,6 +135,7 @@ export function bindPowerKeyboardShortcuts({
   getPageType,
   shadow,
   onFocusSearch,
+  onCtrlFind,
   onMoveSelection,
   onOpenSelected,
   onPinSelected,
@@ -143,6 +145,35 @@ export function bindPowerKeyboardShortcuts({
   onEscape,
 } = {}) {
   if (typeof window === 'undefined') return () => {};
+
+  let lastCtrlFindTs = 0;
+  let slashFocusTimer = null;
+  let slashGuardTimer = null;
+  let activeSlashGuard = null;
+
+  const disarmSlashGuard = () => {
+    if (slashGuardTimer !== null) {
+      clearTimeout(slashGuardTimer);
+      slashGuardTimer = null;
+    }
+    if (activeSlashGuard) {
+      window.removeEventListener('beforeinput', activeSlashGuard, { capture: true });
+      activeSlashGuard = null;
+    }
+  };
+
+  const armSlashGuard = () => {
+    disarmSlashGuard();
+    activeSlashGuard = (ev) => {
+      if (ev && ev.data === '/') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        disarmSlashGuard();
+      }
+    };
+    window.addEventListener('beforeinput', activeSlashGuard, { capture: true });
+    slashGuardTimer = setTimeout(disarmSlashGuard, 60);
+  };
 
   const handler = (e) => {
     if (e.isComposing) return;
@@ -166,8 +197,31 @@ export function bindPowerKeyboardShortcuts({
       return;
     }
 
+    // Dual Ctrl+F / Cmd+F (EN/RU/LV via e.code === 'KeyF'):
+    // 1st press outside editable inputs (> 2500ms) -> LVPP instant filter (if onCtrlFind returns true);
+    // 2nd press within 2500ms (or while inside #lvpp-local-filter-input) -> native browser Find-in-Page.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'KeyF') {
+      const now = Date.now();
+      if (
+        getPageType?.() === 'results' &&
+        !hasBlockingModalOpen(shadow) &&
+        !isEditableNode(trueTarget) &&
+        trueTarget?.id !== 'lvpp-local-filter-input' &&
+        now - lastCtrlFindTs > 2500
+      ) {
+        if (onCtrlFind?.()) {
+          e.preventDefault();
+          e.stopPropagation();
+          lastCtrlFindTs = now;
+          return;
+        }
+      }
+      return;
+    }
+
     if (isEditableNode(trueTarget)) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (hasBlockingModalOpen(shadow)) return;
 
     // '?' (works on EN Shift+/ and RU Shift+7)
     if ((e.code === 'Slash' && e.shiftKey) || e.key === '?') {
@@ -177,16 +231,21 @@ export function bindPowerKeyboardShortcuts({
       return;
     }
 
-    // '/' focuses filter/search (capture phase prevents Firefox Quick Find; deferred focus prevents literal '/' leaking)
+    // '/' focuses filter/search (capture phase prevents Firefox Quick Find;
+    // deferred focus + 60ms one-shot capture beforeinput guard prevents synthetic/IME '/' leaking)
     if ((e.code === 'Slash' || e.code === 'NumpadDivide' || e.key === '/') && !e.shiftKey) {
       e.preventDefault();
       e.stopPropagation();
-      setTimeout(() => onFocusSearch?.(), 0);
+      if (slashFocusTimer !== null) clearTimeout(slashFocusTimer);
+      slashFocusTimer = setTimeout(() => {
+        slashFocusTimer = null;
+        onFocusSearch?.();
+        armSlashGuard();
+      }, 0);
       return;
     }
 
     if (getPageType?.() !== 'results' || e.shiftKey) return;
-    if (hasBlockingModalOpen(shadow)) return;
 
     if (e.code === 'KeyJ') {
       e.preventDefault();
@@ -227,5 +286,10 @@ export function bindPowerKeyboardShortcuts({
   window.addEventListener('keydown', handler, { capture: true });
   return () => {
     window.removeEventListener('keydown', handler, { capture: true });
+    if (slashFocusTimer !== null) {
+      clearTimeout(slashFocusTimer);
+      slashFocusTimer = null;
+    }
+    disarmSlashGuard();
   };
 }

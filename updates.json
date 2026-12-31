@@ -66,6 +66,19 @@
               "strict_min_version": "142.0"
             }
           }
+        },
+        {
+          "version": "2.0.2",
+          "update_link": "https://github.com/ainodalok/lv-price-pro/releases/download/v2.0.2/lv-price-pro-2.0.2-firefox-signed.xpi",
+          "update_hash": "sha256:4305613068bca4fd03631b6a3bc733af279efdcc04821e42c8d0bfd4ad35f479",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "140.0"
+            },
+            "gecko_android": {
+              "strict_min_version": "142.0"
+            }
+          }
         }
       ]
     }

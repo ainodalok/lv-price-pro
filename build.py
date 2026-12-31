@@ -19,15 +19,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
-VERSION = "1.5.0"
+VERSION = "2.0.0"
 
 # Mozilla AMO enforces a strict 45-char limit on manifest.json "name"
 EXTENSION_NAME = "LV Price Pro — Salidzini & KurPirkt"
 assert len(EXTENSION_NAME) <= 45, f"Name too long ({len(EXTENSION_NAME)} > 45)"
 # Chrome Web Store enforces a strict 132-char limit on manifest.json "description"
 EXTENSION_DESCRIPTION = (
-    "Удобный UI, фасеты, группировка, Google-операторы, честная цена с доставкой, "
-    "PTAC и гистограмма для salidzini.lv и kurpirkt.lv."
+    "Удобный UI, фасеты, история цен, ISOP-корзина, поиск S+K, "
+    "операторы, честная цена с доставкой и PTAC для Salidzini/KurPirkt."
 )
 assert len(EXTENSION_DESCRIPTION) <= 132, f"Description too long ({len(EXTENSION_DESCRIPTION)} > 132)"
 
@@ -808,9 +808,17 @@ def bundle_popup() -> str:
     return bundle_entry("popup/popup.js", base_dir=SRC)
 
 
+def bundle_background() -> str:
+    return bundle_entry("background/background.js", base_dir=SRC)
+
+
+def bundle_permissions() -> str:
+    return bundle_entry("popup/permissions.js", base_dir=SRC)
+
+
 def base_manifest(is_firefox: bool) -> dict:
-    # No host_permissions needed: content scripts make same-origin fetches under content_scripts.matches,
-    # and popup toggles open tabs live via storage.onChanged!
+    # ZERO static host_permissions: content scripts make same-origin fetches under content_scripts.matches,
+    # and opt-in dual-site meta-search requests optional_host_permissions only on explicit user action!
     manifest = {
         "manifest_version": 3,
         "name": EXTENSION_NAME,
@@ -818,6 +826,12 @@ def base_manifest(is_firefox: bool) -> dict:
         "version": VERSION,
         "description": EXTENSION_DESCRIPTION,
         "permissions": ["storage"],
+        "optional_host_permissions": list(MATCH_URLS),
+        "background": (
+            {"scripts": ["background.js"]}
+            if is_firefox
+            else {"service_worker": "background.js"}
+        ),
         "icons": {
             "16": "icons/icon16.png",
             "48": "icons/icon48.png",
@@ -867,8 +881,11 @@ def write_extension_target(
     target_dir: Path,
     boot_js: str,
     bundle_js: str,
+    background_js: str,
     popup_js: str,
     popup_html: str,
+    permissions_js: str,
+    permissions_html: str,
     is_firefox: bool,
     archive_path: Path,
 ):
@@ -882,6 +899,9 @@ def write_extension_target(
 
     (target_dir / "popup" / "popup.html").write_text(popup_html, encoding="utf-8", newline="\n")
     (target_dir / "popup" / "popup.js").write_text(popup_js, encoding="utf-8", newline="\n")
+    (target_dir / "popup" / "permissions.html").write_text(permissions_html, encoding="utf-8", newline="\n")
+    (target_dir / "popup" / "permissions.js").write_text(permissions_js, encoding="utf-8", newline="\n")
+    (target_dir / "background.js").write_text(background_js, encoding="utf-8", newline="\n")
     (target_dir / "boot.js").write_text(boot_js, encoding="utf-8", newline="\n")
     (target_dir / "content.js").write_text(bundle_js, encoding="utf-8", newline="\n")
     (target_dir / "manifest.json").write_text(
@@ -902,15 +922,21 @@ def build():
     DIST.mkdir(parents=True, exist_ok=True)
     boot_js = bundle_boot()
     bundle_js = bundle_app()
+    background_js = bundle_background()
     popup_js = bundle_popup()
+    permissions_js = bundle_permissions()
     popup_html = (SRC / "popup" / "popup.html").read_text(encoding="utf-8").replace("{{VERSION}}", VERSION)
+    permissions_html = (SRC / "popup" / "permissions.html").read_text(encoding="utf-8").replace("{{VERSION}}", VERSION)
 
     write_extension_target(
         DIST / "chromium",
         boot_js,
         bundle_js,
+        background_js,
         popup_js,
         popup_html,
+        permissions_js,
+        permissions_html,
         is_firefox=False,
         archive_path=DIST / "lv-price-pro-chromium.zip",
     )
@@ -919,8 +945,11 @@ def build():
         DIST / "firefox",
         boot_js,
         bundle_js,
+        background_js,
         popup_js,
         popup_html,
+        permissions_js,
+        permissions_html,
         is_firefox=True,
         archive_path=DIST / "lv-price-pro-firefox.xpi",
     )
@@ -946,7 +975,11 @@ def build():
 
     size_kb = len(bundle_js.encode("utf-8")) / 1024.0
     boot_kb = len(boot_js.encode("utf-8")) / 1024.0
-    print(f"Built LV Price Pro v{VERSION} successfully ({size_kb:.1f} KB content, {boot_kb:.1f} KB boot):")
+    bg_kb = len(background_js.encode("utf-8")) / 1024.0
+    print(
+        f"Built LV Price Pro v{VERSION} successfully "
+        f"({size_kb:.1f} KB content, {boot_kb:.1f} KB boot, {bg_kb:.1f} KB bg):"
+    )
     print(f"  - Chromium  : {DIST / 'chromium'} (+ lv-price-pro-chromium.zip)")
     print(f"  - Firefox   : {DIST / 'firefox'} (+ lv-price-pro-firefox.xpi)")
     print(f"  - Userscript: {us_dir / 'lv-price-pro.user.js'} (+ lv-price-pro.meta.js)")

@@ -34,8 +34,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 EXPECTED_GECKO_ID = "lv-price-pro@local.extension"
+EXPECTED_OPTIONAL_ORIGINS = [
+    "https://www.salidzini.lv/*",
+    "https://salidzini.lv/*",
+    "https://www.kurpirkt.lv/*",
+    "https://kurpirkt.lv/*",
+]
 PTAC_REGNR_RE = re.compile(r"^[45]\d{10}$")
 SHA256_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
 
 DANGEROUS_SINKS = [
     ("innerHTML", r"\.innerHTML\b"),
@@ -248,7 +255,27 @@ def main() -> int:
             check(m.get("version") == version, f"{target} manifest version != {version}: {m.get('version')}")
             check(0 < len(name) <= 45, f"{target} name > 45 chars ({len(name)}): {name!r}")
             check(len(desc) <= 132, f"{target} description > 132 chars ({len(desc)})")
-            check("host_permissions" not in m, f"{target} manifest must not request host_permissions")
+            check("host_permissions" not in m, f"{target} manifest must not request static host_permissions")
+            check(
+                m.get("optional_host_permissions") == EXPECTED_OPTIONAL_ORIGINS,
+                f"{target} manifest optional_host_permissions mismatch: {m.get('optional_host_permissions')}",
+            )
+            check(
+                "declarativeNetRequest" not in (m.get("permissions") or []),
+                f"{target} manifest must not request declarativeNetRequest",
+            )
+
+            bg = m.get("background") or {}
+            if target == "chromium":
+                check(
+                    bg.get("service_worker") == "background.js",
+                    f"chromium manifest background.service_worker != 'background.js': {bg}",
+                )
+            else:
+                check(
+                    bg.get("scripts") == ["background.js"],
+                    f"firefox manifest background.scripts != ['background.js']: {bg}",
+                )
 
             cscripts = m.get("content_scripts", [])
             has_boot = any(
@@ -273,12 +300,21 @@ def main() -> int:
                     f"firefox missing data_collection_permissions none: {gecko}",
                 )
 
-        phtml = DIST / target / "popup" / "popup.html"
-        check(phtml.exists(), f"Missing {phtml}")
-        if phtml.exists():
-            txt = phtml.read_text("utf-8")
-            check("{{VERSION}}" not in txt, f"{target} popup.html has unreplaced {{{{VERSION}}}}")
-            check(f"v{version}" in txt, f"{target} popup.html missing v{version}")
+        for popup_name in ("popup.html", "permissions.html"):
+            popup_html = DIST / target / "popup" / popup_name
+            check(popup_html.exists(), f"Missing {popup_html}")
+            if popup_html.exists():
+                popup_raw = popup_html.read_bytes()
+                check(b"\r" not in popup_raw, f"{target} popup/{popup_name} contains CRLF")
+                popup_txt = popup_raw.decode("utf-8")
+                check("{{VERSION}}" not in popup_txt, f"{target} popup/{popup_name} has unreplaced {{{{VERSION}}}}")
+                check(f"v{version}" in popup_txt, f"{target} popup/{popup_name} missing v{version}")
+                for sm in SCRIPT_TAG_RE.finditer(popup_txt):
+                    attrs, body = sm.group(1), sm.group(2)
+                    check(
+                        bool(re.search(r"\bsrc\s*=", attrs, re.IGNORECASE)) and not body.strip(),
+                        f"{target} popup/{popup_name} violates MV3 CSP (inline <script> detected)",
+                    )
 
     # 4. Firefox self-hosted updates.json check
     updates_path = ROOT / "updates.json"
@@ -320,10 +356,14 @@ def main() -> int:
     js_files = [
         DIST / "chromium" / "boot.js",
         DIST / "chromium" / "content.js",
+        DIST / "chromium" / "background.js",
         DIST / "chromium" / "popup" / "popup.js",
+        DIST / "chromium" / "popup" / "permissions.js",
         DIST / "firefox" / "boot.js",
         DIST / "firefox" / "content.js",
+        DIST / "firefox" / "background.js",
         DIST / "firefox" / "popup" / "popup.js",
+        DIST / "firefox" / "popup" / "permissions.js",
         DIST / "userscript" / "lv-price-pro.user.js",
     ]
     zero_iframe_files = {
@@ -373,11 +413,19 @@ def main() -> int:
         check(bool(re.search(r"^// @downloadURL\s+https://\S+/lv-price-pro\.user\.js\s*$", meta_txt, re.MULTILINE)), "lv-price-pro.meta.js missing @downloadURL")
         check(bool(re.search(rf"^// @version\s+{re.escape(version)}\s*$", meta_txt, re.MULTILINE)), f"lv-price-pro.meta.js missing @version {version}")
         check(bool(re.search(r"^// @run-at\s+document-start\s*$", meta_txt, re.MULTILINE)), "lv-price-pro.meta.js missing @run-at document-start")
+        check(
+            "GM_xmlhttpRequest" not in meta_txt and "GM.xmlHttpRequest" not in meta_txt,
+            "lv-price-pro.meta.js must NOT contain GM_xmlhttpRequest / GM.xmlHttpRequest",
+        )
 
     if us_path.exists():
         us = us_path.read_text("utf-8")
         check("// @noframes" in us, "Userscript missing @noframes")
         check("GM_addValueChangeListener" in us, "Userscript missing @grant GM_addValueChangeListener")
+        check(
+            "GM_xmlhttpRequest" not in us and "GM.xmlHttpRequest" not in us,
+            "Userscript must NOT contain GM_xmlhttpRequest / GM.xmlHttpRequest (Safari iOS ITP safety)",
+        )
         check(bool(re.search(rf"^// @version\s+{re.escape(version)}\s*$", us, re.MULTILINE)), f"Userscript missing @version {version}")
         check(bool(re.search(r"^// @updateURL\s+https://\S+/lv-price-pro\.meta\.js\s*$", us, re.MULTILINE)), "Userscript missing @updateURL")
         check(bool(re.search(r"^// @downloadURL\s+https://\S+/lv-price-pro\.user\.js\s*$", us, re.MULTILINE)), "Userscript missing @downloadURL")
@@ -457,6 +505,9 @@ def main() -> int:
                     check("BUILD_AMO.md" in arc_names, "lv-price-pro-source.zip missing BUILD_AMO.md")
                 else:
                     check("boot.js" in arc_names, f"{arc} missing boot.js")
+                    check("background.js" in arc_names, f"{arc} missing background.js")
+                    check("popup/permissions.html" in arc_names, f"{arc} missing popup/permissions.html")
+                    check("popup/permissions.js" in arc_names, f"{arc} missing popup/permissions.js")
                 for info in zf.infolist():
                     if Path(info.filename).suffix.lower() in TEXT_EXTS:
                         if b"\r" in zf.read(info.filename):
@@ -502,6 +553,16 @@ def main() -> int:
             line_no = vs_code[: m.start()].count("\n") + 1
             line_txt = vs_code.splitlines()[line_no - 1].strip()
             errors.append(f"src/ui/virtualScroller.js:{line_no} contains BFCache-breaking unload listener: {line_txt[:100]}")
+
+    # 12. Sparkline SVG static security checks (when src/ui/sparkline.js is present)
+    spark_path = ROOT / "src/ui/sparkline.js"
+    if spark_path.exists():
+        spark_code = spark_path.read_text("utf-8")
+        for name, pat in DANGEROUS_SINKS[:3]:
+            for m in re.finditer(pat, spark_code):
+                line_no = spark_code[: m.start()].count("\n") + 1
+                line_txt = spark_code.splitlines()[line_no - 1].strip()
+                errors.append(f"src/ui/sparkline.js:{line_no} contains {name}: {line_txt[:100]}")
 
     if errors:
         return fail(errors)

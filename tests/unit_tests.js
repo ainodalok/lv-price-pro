@@ -1,7 +1,8 @@
-// Comprehensive 40-test V8 unit suite covering tokenizer, operators, parsers,
+// Comprehensive 52-test V8 unit suite covering tokenizer, operators, parsers,
 // security/ReDoS/storage hardening, Cloudflare safety, real iPhone 18 listings,
-// v1.4.0 PTAC Shield/Honest Pricing/StagingBuffer, and v1.5.0 Stemmer, Spec Ontology,
-// Baymard Facets, Canonical Model Grouping, Accessory Classifier v4 & Unit-Price Pipeline.
+// v1.4.0 PTAC Shield/Honest Pricing/StagingBuffer, v1.5.0 Stemmer/Spec Ontology/
+// Baymard Facets/Canonical Model Grouping/Accessory Classifier v4/Unit-Price Pipeline,
+// and v2.0.0 Omnibus 30d/Backup v2/Sparklines/MAD Anomalies/EU Parity/Cart/ISOP/Meta-Search.
 
 import { parseWithFallback } from '../src/adapters/fallbackParser.js';
 import { kurpirktAdapter } from '../src/adapters/kurpirkt.js';
@@ -11,6 +12,14 @@ import {
   parseShippingDetails,
   salidziniAdapter,
 } from '../src/adapters/salidzini.js';
+import {
+  MAX_CART_SLOTS,
+  MAX_OFFERS_PER_SLOT,
+  buildCartSlotFromItem,
+  removeCartSlot,
+  sanitizeCart,
+  upsertCartSlot,
+} from '../src/core/cartStore.js';
 import { DEFAULT_SETTINGS, TRUSTED_LV_SHOPS } from '../src/core/constants.js';
 import { checkVariantVeto, groupItemsByModel, normalizeSku } from '../src/core/entityResolver.js';
 import { clearHostCooldown, getGateStatus } from '../src/core/fetchGate.js';
@@ -18,10 +27,28 @@ import {
   applyPipeline,
   buildPriceHistogram,
   computeBayesianRating,
+  computeCohortPriceAnomalies,
   getEffectivePrice,
   isDeliveryCostUnknown,
   isLikelyAccessory,
 } from '../src/core/filterEngine.js';
+import { solveBasketIsop } from '../src/core/isopSolver.js';
+import {
+  buildSecondarySearchUrl,
+  getMetaSearchCapabilities,
+  getSecondaryAdapter,
+  mergeCrossSiteOffers,
+} from '../src/core/metaSearch.js';
+import {
+  exportOmnibusSnapshot,
+  getEpochDay,
+  getHistorySkuKeyForItem,
+  getOmnibusSeries,
+  getOmnibusStats,
+  mergeOmnibusStores,
+  recordItemsToOmnibus,
+  resetOmnibusForTests,
+} from '../src/core/omnibusStore.js';
 import { matchPtacShop } from '../src/core/ptacMatcher.js';
 import {
   evaluateQuery,
@@ -49,10 +76,22 @@ import {
   russianStem,
   stemToken,
 } from '../src/core/stemmer.js';
-import { mergeSettings } from '../src/core/storage.js';
+import {
+  exportSettingsJson,
+  mergeSettings,
+  parseImportedBackupJson,
+} from '../src/core/storage.js';
 import { buildSearchIndex, extractSkus, generateQueryVariants } from '../src/core/tokenizer.js';
 import { PTAC_SNAPSHOT } from '../src/data/ptacSnapshot.js';
 import { safeUrl } from '../src/ui/dom.js';
+import {
+  AMAZON_DE_FREE_SHIP_EUR,
+  EU_OSS_VAT_DIVISOR,
+  buildGeizhalsUrl,
+  buildHagglezonUrl,
+  computeAmazonDeParity,
+} from '../src/ui/formatters.js';
+import { createOmnibusBadgeNode, createSparklineNode } from '../src/ui/sparkline.js';
 
 export function runAllTests() {
   const results = [];
@@ -90,6 +129,10 @@ export function runAllTests() {
       category: extra.category || '',
       rating: extra.rating !== undefined ? extra.rating : 4.5,
       reviews: extra.reviews !== undefined ? extra.reviews : '',
+      url: extra.url || '',
+      stockText: extra.stockText || '',
+      deliverySummary: extra.deliverySummary || '',
+      ...(extra.skus !== undefined ? { skus: extra.skus } : {}),
       inStock: extra.inStock ?? true,
       isSponsored: extra.isSponsored ?? false,
       isUsed: extra.isUsed ?? false,
@@ -1288,6 +1331,726 @@ export function runAllTests() {
     const s256 = makeItem('Samsung Galaxy S24 256GB SM-S921B', { id: 'ts2', price: 720, skus: ['SM-S921B'] });
     const tGrouped = groupItemsByModel([shortS, s128, s256]);
     assert(tGrouped.length === 2, `128GB and 256GB must not merge transitively via null-capacity anchor, got ${tGrouped.length}`);
+  });
+
+  // ==================== v2.0.0 UNIT TESTS (42–51) ====================
+
+  test('v2.0.0 omnibusStore: delta encoding, same-day min dedup, 30d pruning, LRU protected SKUs & getOmnibusSeries', () => {
+    resetOmnibusForTests();
+    try {
+      const baseDay = 20500;
+      const dayTs = (d) => d * 86400000 + 3600000;
+      assert(getEpochDay(dayTs(baseDay)) === baseDay, 'getEpochDay must match epoch day');
+
+      const ssd1 = makeItem('Samsung 990 PRO 2TB NVMe SSD MZ-V9P2T0BW', { shop: 'cheapshop.lv', price: 165 });
+      const ssd2 = makeItem('Samsung 990 PRO 2TB NVMe SSD MZ-V9P2T0B/EU', { shop: 'dateks.lv', price: 175 });
+      const histKey = getHistorySkuKeyForItem(ssd1);
+      assert(histKey && histKey === getHistorySkuKeyForItem(ssd2), `Regional EU/BW SSD variants should share historySkuKey: ${histKey}`);
+
+      // Day D-35 (must be pruned once D is recorded), D-10, D-5, and same-day D with higher & lower observations
+      recordItemsToOmnibus([makeItem(ssd1.title, { shop: 'cheapshop.lv', price: 120 })], {
+        trustedShops: ['dateks.lv'],
+        nowTs: dayTs(baseDay - 35),
+      });
+      recordItemsToOmnibus(
+        [
+          makeItem(ssd1.title, { shop: 'cheapshop.lv', price: 160 }),
+          makeItem(ssd2.title, { shop: 'dateks.lv', price: 170 }),
+        ],
+        { trustedShops: ['dateks.lv'], nowTs: dayTs(baseDay - 10) }
+      );
+      recordItemsToOmnibus(
+        [
+          makeItem(ssd1.title, { shop: 'cheapshop.lv', price: 155 }),
+          makeItem(ssd2.title, { shop: 'dateks.lv', price: 168 }),
+        ],
+        { trustedShops: ['dateks.lv'], nowTs: dayTs(baseDay - 5) }
+      );
+      // Same-day dedup: higher price first, then lower price -> keeps min only
+      recordItemsToOmnibus([makeItem(ssd1.title, { shop: 'cheapshop.lv', price: 180 })], {
+        trustedShops: ['dateks.lv'],
+        nowTs: dayTs(baseDay),
+      });
+      recordItemsToOmnibus(
+        [
+          makeItem(ssd1.title, { shop: 'cheapshop.lv', price: 149 }),
+          makeItem(ssd2.title, { shop: 'dateks.lv', price: 159 }),
+          makeItem(ssd1.title, { shop: 'other.lv', price: 152 }),
+        ],
+        { trustedShops: ['dateks.lv'], nowTs: dayTs(baseDay) }
+      );
+
+      const snap = exportOmnibusSnapshot();
+      const entry = snap.skus[histKey];
+      assert(entry && entry.p.length === 3, `Expected 3 points after 30d pruning (D-10, D-5, D), got ${entry?.p?.length}`);
+      assert(entry.p[0][0] === baseDay - 10 && entry.p[1][0] === 5 && entry.p[2][0] === 5, `Delta encoding broken: ${JSON.stringify(entry.p)}`);
+      assert(entry.p[2][1] === 14900 && entry.p[2][3] === 15900, `Same-day min dedup failed: ${JSON.stringify(entry.p[2])}`);
+
+      const series = getOmnibusSeries(histKey, 149);
+      assert(series && series.daysCount === 3, 'getOmnibusSeries should return 3 days');
+      assert(series.min30All === 149 && series.max30All === 160 && series.min30Trusted === 159, `Series bounds wrong: ${JSON.stringify(series)}`);
+      assert(series.isNewLow30d === true && series.isAboveMin30Pct === false, 'New 30d low flag wrong');
+
+      const highSeries = getOmnibusSeries(histKey, 185);
+      assert(highSeries.isAboveMin30Pct === true && highSeries.isNewLow30d === false, '+15% above min flag wrong');
+
+      // LRU eviction respects 500-SKU cap AND protects pinned/cart SKUs
+      const protectedSku = 'PROT9999X1';
+      recordItemsToOmnibus(
+        [makeItem(`Protected Item ${protectedSku}`, { shop: 'dateks.lv', price: 200, skus: [protectedSku] })],
+        { nowTs: dayTs(baseDay - 20), protectedSkus: new Set([protectedSku]) }
+      );
+      const bulk = [];
+      for (let i = 0; i < 510; i++) {
+        const code = `SKU${String(i).padStart(5, '0')}X`;
+        bulk.push(makeItem(`Bulk Product ${code}`, { id: `b_${i}`, shop: '1a.lv', price: 100 + i, skus: [code] }));
+      }
+      recordItemsToOmnibus(bulk, { nowTs: dayTs(baseDay), protectedSkus: new Set([protectedSku]) });
+      const stats = getOmnibusStats();
+      assert(stats.skuCount <= 500, `SKU cap exceeded: ${stats.skuCount}`);
+      assert(getOmnibusSeries(protectedSku, 200) !== null, 'Protected SKU must survive 500-SKU LRU eviction');
+      assert(stats.approxBytes > 0 && stats.shopCount >= 2, 'getOmnibusStats should report positive bytes & shops');
+    } finally {
+      resetOmnibusForTests();
+    }
+  });
+
+  test('v2.0.0 Backup v2: exportSettingsJson + parseImportedBackupJson (settings + cart + omnibus) & v1 compatibility', () => {
+    const sampleSettings = mergeSettings({ blacklistedShops: ['joom.com'], metaSearchEnabled: true, viewMode: 'list' });
+    const sampleCart = sanitizeCart({
+      v: 1,
+      slots: [
+        {
+          id: 'slot_demo',
+          label: 'Samsung 990 PRO 2TB',
+          query: 'MZ-V9P2T0BW',
+          historySkuKey: 'MZV9P2T0',
+          anchorPrice: 149,
+          updatedAt: 1700000000000,
+          offers: [{ shop: 'dateks.lv', priceCents: 14900, url: 'https://www.salidzini.lv/click?id=1' }],
+        },
+      ],
+    });
+    const sampleOmnibus = {
+      v: 1,
+      shops: ['dateks.lv'],
+      skus: { MZV9P2T0: { l: 20500, p: [[20500, 14900, 0, 14900, 0]] } },
+    };
+
+    const exported = exportSettingsJson(sampleSettings, { cart: sampleCart, omnibus: sampleOmnibus });
+    const rawObj = JSON.parse(exported);
+    assert(rawObj._format === 'lv-price-pro-backup' && rawObj._version === 2, 'Backup v2 envelope invalid');
+
+    const parsedV2 = parseImportedBackupJson(exported);
+    assert(parsedV2.version === 2, 'Expected version 2');
+    assert(parsedV2.settings.metaSearchEnabled === true && parsedV2.settings.viewMode === 'list', 'v2 settings not restored');
+    assert(parsedV2.cart && parsedV2.cart.slots.length === 1 && parsedV2.cart.slots[0].id === 'slot_demo', 'v2 cart not restored');
+    assert(parsedV2.omnibus && parsedV2.omnibus.skus.MZV9P2T0, 'v2 omnibus not restored');
+
+    // v1 wrapped settings compatibility
+    const v1Json = JSON.stringify({
+      _format: 'lv-price-pro-settings',
+      settings: { blacklistedShops: ['temu.com'], viewMode: 'grid' },
+    });
+    const parsedV1 = parseImportedBackupJson(v1Json);
+    assert(parsedV1.version === 1 && parsedV1.cart === null && parsedV1.omnibus === null, 'v1 wrapper compatibility broken');
+    assert(parsedV1.settings.viewMode === 'grid' && parsedV1.settings.blacklistedShops.includes('temu.com'), 'v1 settings mismatch');
+
+    // Legacy raw settings JSON compatibility
+    const rawLegacy = parseImportedBackupJson(JSON.stringify({ blacklistedShops: ['joom.com'], viewMode: 'table' }));
+    assert(rawLegacy.version === 1 && rawLegacy.settings.viewMode === 'table', 'Raw legacy JSON compatibility broken');
+  });
+
+  test('v2.0.0 sparkline.js: <3d null guard, >=3d SVG createElementNS rendering, IQR outlier clipping & Omnibus badges', () => {
+    const shortSeries = {
+      historySkuKey: 'TEST1234',
+      daysCount: 2,
+      min30All: 100,
+      max30All: 110,
+      min30Trusted: 105,
+      currentPrice: 100,
+      isNewLow30d: true,
+      isAboveMin30Pct: false,
+      pointsAll: [
+        { day: 20500, price: 110, shop: '1a.lv' },
+        { day: 20501, price: 100, shop: 'dateks.lv' },
+      ],
+      pointsTrusted: [{ day: 20501, price: 105, shop: 'dateks.lv' }],
+    };
+    assert(createSparklineNode(shortSeries) === null, '< 3 days must return null sparkline');
+
+    const outlierSeries = {
+      historySkuKey: 'TEST1234',
+      daysCount: 5,
+      min30All: 100,
+      max30All: 9999,
+      min30Trusted: 102,
+      currentPrice: 100,
+      isNewLow30d: true,
+      isAboveMin30Pct: false,
+      pointsAll: [
+        { day: 20500, price: 104, shop: 'a.lv' },
+        { day: 20501, price: 102, shop: 'a.lv' },
+        { day: 20502, price: 9999, shop: 'crazy.lv' },
+        { day: 20503, price: 101, shop: 'a.lv' },
+        { day: 20504, price: 100, shop: 'dateks.lv' },
+      ],
+      pointsTrusted: [
+        { day: 20500, price: 106, shop: 'dateks.lv' },
+        { day: 20504, price: 102, shop: 'dateks.lv' },
+      ],
+    };
+    const svg = createSparklineNode(outlierSeries, { width: 92, height: 24 });
+    assert(svg && svg.tagName.toLowerCase() === 'svg', 'Expected SVG element for >= 3 days');
+    assert(svg.namespaceURI === 'http://www.w3.org/2000/svg', 'SVG must use SVG namespace via createElementNS');
+    const polylines = svg.querySelectorAll('polyline');
+    assert(polylines.length === 2, `Expected 2 polylines (all + trusted), got ${polylines.length}`);
+    // Verify IQR clipping kept normal points vertically separated (not flattened to identical y!)
+    const allYs = polylines[0]
+      .getAttribute('points')
+      .trim()
+      .split(/\s+/)
+      .map((pair) => Number(pair.split(',')[1]));
+    assert(Math.abs(allYs[0] - allYs[4]) >= 1.5, `IQR clipping failed to preserve normal price spread: ${allYs.join(',')}`);
+
+    // Omnibus badges
+    assert(createOmnibusBadgeNode({ ...shortSeries, daysCount: 1 }, 100) === null, 'daysCount < 2 must return null badge');
+    const lowBadge = createOmnibusBadgeNode(shortSeries, 100);
+    assert(lowBadge && lowBadge.className.includes('lvpp-badge-omnibus-low'), 'Expected low badge at min30');
+    const nearBadge = createOmnibusBadgeNode(shortSeries, 104);
+    assert(nearBadge && nearBadge.className.includes('lvpp-badge-omnibus-near'), 'Expected near badge at +4%');
+    const midBadge = createOmnibusBadgeNode(shortSeries, 110);
+    assert(midBadge === null, 'Expected null badge in neutral +10% band');
+    const highBadge = createOmnibusBadgeNode(shortSeries, 120);
+    assert(highBadge && highBadge.className.includes('lvpp-badge-omnibus-high') && highBadge.textContent.includes('+20%'), 'Expected +20% high badge');
+  });
+
+  test('v2.0.0 filterEngine MAD + Modified Z-Score: suspicious_low dumping alert, honest good_deal & PVN 0% guard', () => {
+    const cohort = [
+      makeItem('Sony WH-1000XM5 Bait', { id: 'a_bait', shop: 'shady.lv', price: 150 }),
+      makeItem('Sony WH-1000XM5 Honest Deal', { id: 'a_deal', shop: 'dateks.lv', price: 245 }),
+      makeItem('Sony WH-1000XM5 PVN0 Deal', { id: 'a_pvn0', shop: 'vat0.lv', price: 245, isVatZero: true }),
+      makeItem('Sony WH-1000XM5 #1', { id: 'a1', shop: '1a.lv', price: 298 }),
+      makeItem('Sony WH-1000XM5 #2', { id: 'a2', shop: 'rdveikals.lv', price: 300 }),
+      makeItem('Sony WH-1000XM5 #3', { id: 'a3', shop: 'euronics.lv', price: 302 }),
+      makeItem('Sony WH-1000XM5 #4', { id: 'a4', shop: '220.lv', price: 305 }),
+      makeItem('Sony WH-1000XM5 #5', { id: 'a5', shop: 'm79.lv', price: 308 }),
+      makeItem('Sony WH-1000XM5 #6', { id: 'a6', shop: 'aio.lv', price: 310 }),
+      makeItem('Sony WH-1000XM5 #7', { id: 'a7', shop: 'balticdata.lv', price: 315 }),
+    ];
+
+    const pipe = applyPipeline(cohort, { blacklistedShops: [], deduplicate: false });
+    const byId = new Map(pipe.items.map((it) => [it.id, it]));
+    assert(byId.get('a_bait')?._priceAnomaly?.kind === 'suspicious_low', `Bait 150€ must trigger suspicious_low, got ${JSON.stringify(byId.get('a_bait')?._priceAnomaly)}`);
+    assert(byId.get('a_deal')?._priceAnomaly?.kind === 'good_deal', `Honest 245€ must trigger good_deal, got ${JSON.stringify(byId.get('a_deal')?._priceAnomaly)}`);
+    assert(byId.get('a_pvn0')?._priceAnomaly === null, `PVN 0% 245€ must NOT get good_deal badge, got ${JSON.stringify(byId.get('a_pvn0')?._priceAnomaly)}`);
+    assert(byId.get('a2')?._priceAnomaly === null, 'Median item must have null anomaly');
+
+    // Cohort < 5 eligible items -> never flags anomalies
+    const small = cohort.slice(0, 4);
+    const smallRes = computeCohortPriceAnomalies(small);
+    assert(smallRes.eligibleCount === 4 && small.every((it) => it._priceAnomaly === null), 'n < 5 must disable anomaly detection');
+  });
+
+  test('v2.0.0 formatters EU Price Parity: Amazon.de OSS VAT (/1.0168), 59€ threshold, QWERTZ warning, Geizhals & Hagglezon URLs', () => {
+    assert(EU_OSS_VAT_DIVISOR === 1.0168 && AMAZON_DE_FREE_SHIP_EUR === 59, 'EU OSS constants mismatch');
+
+    const ssdParity = computeAmazonDeParity(101.68, { title: 'Samsung 990 PRO 2TB SSD' });
+    assert(ssdParity && ssdParity.deBreakEvenEur === 100, `Expected 100€ break-even, got ${ssdParity?.deBreakEvenEur}`);
+    assert(ssdParity.freeShipEligible === true && ssdParity.qwertzWarning === false, 'SSD >= 59€ parity flags wrong');
+    assert(ssdParity.tooltip.includes('1.0168') && ssdParity.tooltip.includes('59'), 'Tooltip missing OSS/59€ hint');
+
+    const kbParity = computeAmazonDeParity(45, { title: 'Logitech MX Keys Wireless Keyboard' });
+    assert(kbParity && kbParity.freeShipEligible === false && kbParity.qwertzWarning === true, 'Keyboard < 59€ must flag QWERTZ & paid shipping');
+    assert(kbParity.tooltip.includes('QWERTZ'), 'Keyboard tooltip must warn about QWERTZ');
+
+    const laptopParity = computeAmazonDeParity(1199, { title: 'Lenovo ThinkPad T14 Gen 5 Laptop' });
+    assert(laptopParity && laptopParity.qwertzWarning === true && laptopParity.freeShipEligible === true, 'Laptop must trigger QWERTZ warning');
+
+    const skuItem = { title: 'Samsung 990 PRO 2TB', skus: ['MZ-V9P2T0BW'] };
+    assert(buildGeizhalsUrl(skuItem) === 'https://geizhals.eu/?fs=MZ-V9P2T0BW', `Geizhals URL wrong: ${buildGeizhalsUrl(skuItem)}`);
+    assert(buildHagglezonUrl(skuItem) === 'https://www.hagglezon.com/en/s/MZ-V9P2T0BW', `Hagglezon URL wrong: ${buildHagglezonUrl(skuItem)}`);
+  });
+
+  test('v2.0.0 cartStore: buildCartSlotFromItem with variant veto, 8-slot/15-offer caps & URL sanitization', () => {
+    const anchor = makeItem('Apple iPhone 15 128GB Black MTP03PX/A', { id: 'c_a', shop: 'dateks.lv', price: 699 });
+    const pool = [
+      anchor,
+      makeItem('Apple iPhone 15 128GB Black MTP03HX/A', { id: 'c_b', shop: '1a.lv', price: 709 }),
+      makeItem('Apple iPhone 15 256GB Black MTP03PX/A', { id: 'c_veto_cap', shop: 'rdveikals.lv', price: 799 }),
+      makeItem('Apple iPhone 15 128GB Black MTP03PX/A', { id: 'c_veto_used', shop: '220.lv', price: 540, isUsed: true }),
+      makeItem('Apple iPhone 15 128GB Black MTP03PX/A', { id: 'c_veto_ad', shop: 'adshop.lv', price: 650, isSponsored: true }),
+    ];
+    for (let i = 0; i < 20; i++) {
+      pool.push(
+        makeItem('Apple iPhone 15 128GB Black MTP03ZD/A', {
+          id: `c_extra_${i}`,
+          shop: `shop${i}.lv`,
+          price: 710 + i * 5,
+        })
+      );
+    }
+
+    const slot = buildCartSlotFromItem(anchor, pool);
+    assert(slot && slot.offers.length === MAX_OFFERS_PER_SLOT, `Expected ${MAX_OFFERS_PER_SLOT} capped offers, got ${slot?.offers?.length}`);
+    assert(!slot.offers.some((o) => o.shop === 'rdveikals.lv' || o.shop === '220.lv' || o.shop === 'adshop.lv'), 'Variant veto/used/sponsored must be excluded from cart slot');
+    assert(slot.offers[0].shop === 'dateks.lv' && slot.offers[0].priceCents === 69900, 'Cheapest offer must be preserved first');
+
+    // 8-slot cap & removal
+    let cart = { v: 1, slots: [] };
+    for (let i = 0; i < 10; i++) {
+      const s = buildCartSlotFromItem(
+        makeItem(`Unique Product ${i} SKU000${i}Z`, { id: `u_${i}`, shop: 'dateks.lv', price: 50 + i }),
+        []
+      );
+      cart = upsertCartSlot(cart, s);
+    }
+    assert(cart.slots.length === MAX_CART_SLOTS, `Cart must cap at ${MAX_CART_SLOTS} slots, got ${cart.slots.length}`);
+    const removedId = cart.slots[0].id;
+    cart = removeCartSlot(cart, removedId);
+    assert(cart.slots.length === MAX_CART_SLOTS - 1, 'removeCartSlot failed');
+
+    // Strict https?:// URL sanitization
+    const dirty = sanitizeCart({
+      v: 1,
+      slots: [
+        {
+          id: 'xss_slot',
+          label: 'Test',
+          image: 'javascript:alert(1)',
+          offers: [
+            { shop: 'dateks.lv', priceCents: 1000, url: 'javascript:evil()' },
+            { shop: '1a.lv', priceCents: 1100, url: 'https://www.salidzini.lv/click?id=9' },
+          ],
+        },
+      ],
+    });
+    assert(dirty.slots[0].image === '', 'javascript: slot image must be stripped');
+    assert(dirty.slots[0].offers[0].url === '', 'javascript: offer url must be stripped');
+    assert(dirty.slots[0].offers[1].url === 'https://www.salidzini.lv/click?id=9', 'Valid https URL must be kept');
+  });
+
+  test('v2.0.0 isopSolver exactness: 1-shop vs multi-shop, freeShippingThreshold 2-opt, non-waivable serviceFee, pickup, unknown delivery & trustedOnly', () => {
+    // 1. Multi-shop beats 1-shop + savings calculation + trustedOnly filtering
+    const slotsA = [
+      {
+        id: 's1',
+        label: 'RAM',
+        offers: [
+          { shop: 'dateks.lv', priceCents: 10000, deliveryCents: 500, rating: 4.9 },
+          { shop: 'cheap1.lv', priceCents: 7000, deliveryCents: 400, rating: 3.1 },
+          { shop: '1a.lv', priceCents: 9500, deliveryCents: 300, rating: 4.5 },
+        ],
+      },
+      {
+        id: 's2',
+        label: 'SSD',
+        offers: [
+          { shop: 'dateks.lv', priceCents: 10000, deliveryCents: 500, rating: 4.9 },
+          { shop: 'cheap2.lv', priceCents: 7000, deliveryCents: 400, rating: 3.2 },
+          { shop: '1a.lv', priceCents: 9500, deliveryCents: 300, rating: 4.5 },
+        ],
+      },
+    ];
+    const resA = solveBasketIsop(slotsA, { trustedShops: ['dateks.lv', '1a.lv'] });
+    assert(resA.oneShop.feasible && resA.oneShop.totalCents === 19300, `1-shop expected 19300 (1a.lv), got ${resA.oneShop.totalCents}`);
+    assert(resA.minTotal.feasible && resA.minTotal.totalCents === 14800, `minTotal expected 14800, got ${resA.minTotal.totalCents}`);
+    assert(resA.minTotal.savingsVsOneShopCents === 4500, `Expected 4500 cents savings, got ${resA.minTotal.savingsVsOneShopCents}`);
+    assert(resA.trustedOnly.feasible && resA.trustedOnly.totalCents === 19300, `trustedOnly expected 19300, got ${resA.trustedOnly.totalCents}`);
+
+    // 2. Free-shipping threshold 2-opt consolidation + non-waivable serviceFee
+    const slotsB = [
+      {
+        id: 't1',
+        label: 'Item 1',
+        offers: [
+          { shop: 'thresh.lv', priceCents: 3000, deliveryCents: 1000, freeThresholdCents: 5000, serviceFeeCents: 350 },
+          { shop: 'solo1.lv', priceCents: 2800, deliveryCents: 800, serviceFeeCents: 0 },
+        ],
+      },
+      {
+        id: 't2',
+        label: 'Item 2',
+        offers: [
+          { shop: 'thresh.lv', priceCents: 3000, deliveryCents: 1000, freeThresholdCents: 5000, serviceFeeCents: 350 },
+          { shop: 'solo2.lv', priceCents: 2800, deliveryCents: 800, serviceFeeCents: 0 },
+        ],
+      },
+    ];
+    const resB = solveBasketIsop(slotsB);
+    // thresh.lv together: 6000 items + 0 waived ship + 350 non-waivable serviceFee = 6350 vs solo1+solo2 = 7200
+    assert(resB.minTotal.feasible && resB.minTotal.totalCents === 6350, `Threshold+serviceFee expected 6350, got ${resB.minTotal.totalCents}`);
+    assert(resB.minTotal.shippingCents === 0 && resB.minTotal.serviceFeeCents === 350, 'Shipping must waive while serviceFee remains non-waivable');
+    assert(resB.minTotal.shops[0].freeThresholdMet === true, 'freeThresholdMet must be true');
+
+    // 3. Pickup mode & unknown delivery propagation
+    const slotsC = [
+      {
+        id: 'p1',
+        label: 'Mouse',
+        offers: [
+          { shop: 'pickup.lv', priceCents: 5000, deliveryCents: 600, pickupAvailable: true, pickupFeeCents: 0 },
+          { shop: 'mystery.lv', priceCents: 4900, deliveryCents: null, pickupAvailable: false },
+        ],
+      },
+    ];
+    const resCourier = solveBasketIsop(slotsC, { pickupMode: false });
+    assert(resCourier.minTotal.shops[0].shop === 'mystery.lv' && resCourier.minTotal.hasUnknownDelivery === true, 'Unknown delivery flag must propagate');
+    const resPickup = solveBasketIsop(slotsC, { pickupMode: true });
+    assert(resPickup.minTotal.shops[0].shop === 'mystery.lv' && resPickup.oneShop.totalCents === 4900, 'Pickup cheaper option still evaluated');
+
+    const slotsPOnly = [
+      {
+        id: 'p2',
+        label: 'Headset',
+        offers: [
+          { shop: 'pickup.lv', priceCents: 5000, deliveryCents: 600, pickupAvailable: true, pickupFeeCents: 0 },
+          { shop: 'shiponly.lv', priceCents: 4900, deliveryCents: 500, pickupAvailable: false },
+        ],
+      },
+    ];
+    const resPOnly = solveBasketIsop(slotsPOnly, { pickupMode: true });
+    assert(resPOnly.minTotal.totalCents === 5000 && resPOnly.minTotal.shops[0].usedPickup === true, `Pickup mode should pick 5000€ free pickup over 5400€ courier, got ${resPOnly.minTotal.totalCents}`);
+  });
+
+  test('v2.0.0 isopSolver performance & brute-force oracle: 8x15 < 15ms and exact match on multi-shop threshold cases', () => {
+    // 1. Deterministic brute-force oracle on 4 slots x 5 shops with thresholds & service fees
+    const shopConfigs = [
+      { shop: 's0.lv', ship: 500, thresh: 12000, fee: 0 },
+      { shop: 's1.lv', ship: 900, thresh: 9000, fee: 200 },
+      { shop: 's2.lv', ship: 350, thresh: null, fee: 100 },
+      { shop: 's3.lv', ship: 700, thresh: 15000, fee: 0 },
+      { shop: 's4.lv', ship: 450, thresh: 8000, fee: 150 },
+    ];
+    const priceGrid = [
+      [4200, 4600, 4100, 4500, 4300],
+      [5100, 4800, 5300, 4900, 4700],
+      [3500, 3900, 3600, 3400, 3800],
+      [6200, 5900, 6500, 5800, 6100],
+    ];
+    const oracleSlots = priceGrid.map((row, k) => ({
+      id: `o_${k}`,
+      label: `Item ${k}`,
+      offers: row.map((p, s) => ({
+        shop: shopConfigs[s].shop,
+        priceCents: p,
+        deliveryCents: shopConfigs[s].ship,
+        freeThresholdCents: shopConfigs[s].thresh,
+        serviceFeeCents: shopConfigs[s].fee,
+      })),
+    }));
+
+    let bruteMin = Infinity;
+    for (let a = 0; a < 5; a++) {
+      for (let b = 0; b < 5; b++) {
+        for (let c = 0; c < 5; c++) {
+          for (let d = 0; d < 5; d++) {
+            const pick = [a, b, c, d];
+            const sub = [0, 0, 0, 0, 0];
+            const cnt = [0, 0, 0, 0, 0];
+            let total = 0;
+            for (let k = 0; k < 4; k++) {
+              const s = pick[k];
+              total += priceGrid[k][s];
+              sub[s] += priceGrid[k][s];
+              cnt[s]++;
+            }
+            for (let s = 0; s < 5; s++) {
+              if (cnt[s] === 0) continue;
+              total += shopConfigs[s].fee;
+              if (!(shopConfigs[s].thresh && sub[s] >= shopConfigs[s].thresh)) {
+                total += shopConfigs[s].ship;
+              }
+            }
+            if (total < bruteMin) bruteMin = total;
+          }
+        }
+      }
+    }
+    const oracleRes = solveBasketIsop(oracleSlots);
+    assert(oracleRes.minTotal.feasible && oracleRes.minTotal.isExactOptimal, 'Oracle case must solve to exact optimum');
+    assert(oracleRes.minTotal.totalCents === bruteMin, `ISOP ${oracleRes.minTotal.totalCents} != brute-force oracle ${bruteMin}`);
+
+    // 2. 8x15 performance benchmark (< 15ms)
+    let seed = 424242;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const bigSlots = Array.from({ length: 8 }, (_, k) => ({
+      id: `perf_${k}`,
+      label: `Part ${k}`,
+      offers: Array.from({ length: 15 }, (_, s) => ({
+        shop: `shop${s}.lv`,
+        priceCents: 3000 + Math.floor(rand() * 2500) + k * 500,
+        deliveryCents: 299 + (s % 5) * 150,
+        freeThresholdCents: s % 3 === 0 ? 12000 : null,
+        serviceFeeCents: s % 4 === 0 ? 199 : 0,
+        rating: 3.5 + (s % 4) * 0.4,
+      })),
+    }));
+    const perfRes = solveBasketIsop(bigSlots, { trustedShops: ['shop0.lv', 'shop1.lv', 'shop2.lv', 'shop3.lv'] });
+    assert(perfRes.minTotal.feasible, '8x15 stress case must produce feasible solution');
+    assert(perfRes.elapsedMs < 15, `8x15 ISOP exceeded 15ms budget: ${perfRes.elapsedMs}ms`);
+  });
+
+  test('v2.0.0 metaSearch mergeCrossSiteOffers: S+K field fusion, variant veto isolation & collision-free unmatched IDs', () => {
+    const primary = [
+      makeItem('Samsung 990 PRO 2TB NVMe SSD MZ-V9P2T0BW', {
+        id: 'shared_id_1',
+        source: 'salidzini',
+        shop: 'Dateks.lv',
+        price: 155,
+        rating: 4.9,
+        reviews: '8.4K',
+        deliveryCost: 3.5,
+        stockText: 'Ir',
+        url: 'https://www.salidzini.lv/click?id=1',
+      }),
+      makeItem('Apple iPhone 15 128GB Black MTP03PX/A', {
+        id: 's_ip128',
+        source: 'salidzini',
+        shop: '1a.lv',
+        price: 699,
+      }),
+    ];
+    const secondary = [
+      makeItem('Samsung 990 PRO 2TB SSD M.2 MZ-V9P2T0BW', {
+        id: 'k_ssd_1',
+        source: 'kurpirkt',
+        shop: 'dateks.lv',
+        price: 154,
+        rating: null,
+        deliveryCost: null,
+        stockText: '15+ gab. noliktavā',
+        url: 'https://www.kurpirkt.lv/out.php?pid=99',
+      }),
+      // Different capacity at same shop within 2% price -> variant veto MUST keep separate!
+      makeItem('Apple iPhone 15 256GB Black MTP03PX/A', {
+        id: 'k_ip256',
+        source: 'kurpirkt',
+        shop: '1a.lv',
+        price: 705,
+      }),
+      // Unmatched secondary item with colliding ID -> must get unique collision-free ID
+      makeItem('Kingston NV3 1TB NVMe SSD', {
+        id: 'shared_id_1',
+        source: 'kurpirkt',
+        shop: 'rdveikals.lv',
+        price: 69,
+      }),
+    ];
+
+    const merged = mergeCrossSiteOffers(primary, secondary);
+    assert(merged.length === 4, `Expected 4 merged items (1 fused + 1 primary + 2 unmatched), got ${merged.length}`);
+
+    const fused = merged.find((it) => it.mergedSources?.length === 2);
+    assert(fused, 'Expected 1 fused S+K item');
+    assert(fused.mergedSources.join('+') === 'salidzini+kurpirkt', `Wrong mergedSources: ${fused.mergedSources}`);
+    assert(fused.price === 154, `Fused item should pick lower price 154€, got ${fused.price}`);
+    assert(fused.rating === 4.9 && fused.deliveryCost === 3.5, 'Fused item must retain Salidzini rating & delivery');
+    assert(fused.stockText === '15+ gab. noliktavā', `Fused item must adopt richer KurPirkt stock text, got ${fused.stockText}`);
+    assert(fused.url === 'https://www.kurpirkt.lv/out.php?pid=99' && fused.secondaryUrl === 'https://www.salidzini.lv/click?id=1', 'Fused URLs wrong');
+
+    const ids = merged.map((it) => it.id);
+    assert(new Set(ids).size === ids.length, `Duplicate IDs after cross-site merge: ${ids.join(',')}`);
+  });
+
+  test('v2.0.0 metaSearch capabilities & cross-site URL builder', () => {
+    const caps = getMetaSearchCapabilities();
+    assert(typeof caps.canCrossOriginMetaFetch === 'boolean' && typeof caps.isUserscript === 'boolean', 'Capabilities shape invalid');
+    assert(getSecondaryAdapter(salidziniAdapter).id === 'kurpirkt', 'Secondary of Salidzini must be KurPirkt');
+    assert(getSecondaryAdapter(kurpirktAdapter).id === 'salidzini', 'Secondary of KurPirkt must be Salidzini');
+
+    const toKp = buildSecondarySearchUrl(salidziniAdapter, 'rtx 4070', 400);
+    assert(toKp === 'https://www.kurpirkt.lv/cena.php?q=rtx%204070&p1=400', `Wrong Salidzini->KurPirkt URL: ${toKp}`);
+    const toSal = buildSecondarySearchUrl(kurpirktAdapter, 'rtx 4070', 400);
+    assert(toSal === 'https://www.salidzini.lv/cena?q=rtx%204070&cn=400', `Wrong KurPirkt->Salidzini URL: ${toSal}`);
+  });
+
+  test('v2.0.0 Audit P1 regression guards: sparkline inline sizing, Omnibus PVN0/base-price & cross-tab merge, metaSearch disjoint-SKU & cache reset, pinned isUsed/isVatZero', () => {
+    // 1. P1-1: createSparklineNode sets explicit inline SVG style.width & style.height
+    const sparkSeries = {
+      historySkuKey: 'SPARK123',
+      daysCount: 3,
+      min30All: 100,
+      max30All: 120,
+      min30Trusted: 105,
+      currentPrice: 100,
+      isNewLow30d: true,
+      isAboveMin30Pct: false,
+      pointsAll: [
+        { day: 20500, price: 120, shop: '1a.lv' },
+        { day: 20501, price: 110, shop: 'dateks.lv' },
+        { day: 20502, price: 100, shop: 'dateks.lv' },
+      ],
+      pointsTrusted: [
+        { day: 20501, price: 110, shop: 'dateks.lv' },
+        { day: 20502, price: 105, shop: 'dateks.lv' },
+      ],
+    };
+    const sparkSvg = createSparklineNode(sparkSeries, { width: 82, height: 20 });
+    assert(
+      sparkSvg && sparkSvg.style.width === '82px' && sparkSvg.style.height === '20px',
+      `Sparkline must set inline style width=82px height=20px, got w=${sparkSvg?.style?.width} h=${sparkSvg?.style?.height}`
+    );
+
+    // 2. P1-2: recordItemsToOmnibus skips isVatZero: true and blacklisted shops, and records base consumer price
+    const today = getEpochDay();
+    const todayTs = today * 86400000 + 43200000;
+    try {
+      resetOmnibusForTests();
+      const skuTitle = 'Samsung 990 PRO 2TB NVMe SSD MZ-V9P2T0BW';
+      const skuKey = getHistorySkuKeyForItem({ title: skuTitle, skus: ['MZ-V9P2T0BW'] });
+      recordItemsToOmnibus(
+        [
+          makeItem(skuTitle, { id: 'pvn0_1', shop: 'b2b.lv', price: 110, isVatZero: true, skus: ['MZ-V9P2T0BW'] }),
+          makeItem(skuTitle, { id: 'bl_1', shop: 'joom.com', price: 115, skus: ['MZ-V9P2T0BW'] }),
+          makeItem(skuTitle, {
+            id: 'ok_1',
+            shop: 'dateks.lv',
+            price: 150,
+            deliveryCost: 12,
+            serviceFee: 3,
+            skus: ['MZ-V9P2T0BW'],
+          }),
+          makeItem('Only PVN0 Product SKUONLY01X', {
+            id: 'pvn0_only',
+            shop: 'b2b.lv',
+            price: 80,
+            isVatZero: true,
+            skus: ['SKUONLY01X'],
+          }),
+          makeItem('Only Blacklisted Product SKUONLY02X', {
+            id: 'bl_only',
+            shop: 'joom.com',
+            price: 85,
+            skus: ['SKUONLY02X'],
+          }),
+        ],
+        {
+          trustedShops: ['dateks.lv'],
+          blacklistedShops: ['joom.com'],
+          includeDelivery: false,
+          nowTs: todayTs,
+        }
+      );
+      const omniSeries = getOmnibusSeries(skuKey, 150);
+      assert(
+        omniSeries && omniSeries.min30All === 150 && omniSeries.min30Trusted === 150,
+        `Omnibus must skip PVN 0% & blacklisted shops and record base price 150, got ${JSON.stringify(omniSeries)}`
+      );
+      assert(getOmnibusSeries('SKUONLY01X', 80) === null, 'Pure PVN 0% SKU must not be recorded in Omnibus');
+      assert(getOmnibusSeries('SKUONLY02X', 85) === null, 'Pure blacklisted-shop SKU must not be recorded in Omnibus');
+    } finally {
+      resetOmnibusForTests();
+    }
+
+    // 3. P1-3 + P2-1: mergeOmnibusStores unions Tab A (SKU_A) + Tab B (SKU_B) and clamps/drops tampered future days > today + 1
+    const tabA = {
+      v: 1,
+      shops: ['dateks.lv'],
+      skus: {
+        SKU_A: { l: today, p: [[today - 2, 19900, 0, 19900, 0], [2, 18900, 0, 18900, 0]] },
+      },
+    };
+    const tabB = {
+      v: 1,
+      shops: ['1a.lv'],
+      skus: {
+        SKU_B: { l: today, p: [[today - 1, 24900, 0, 0, -1], [1, 23900, 0, 0, -1]] },
+        SKU_FUTURE: { l: today + 120, p: [[today + 120, 9900, 0, 0, -1]] },
+      },
+    };
+    const mergedOmni = mergeOmnibusStores(tabA, tabB, today, new Set(['SKU_A']));
+    assert(
+      mergedOmni &&
+        mergedOmni.skus?.SKU_A?.p?.length === 2 &&
+        mergedOmni.skus?.SKU_B?.p?.length === 2,
+      `mergeOmnibusStores must union SKU_A and SKU_B without loss, got keys=${JSON.stringify(Object.keys(mergedOmni?.skus || {}))}`
+    );
+    assert(
+      Array.isArray(mergedOmni.shops) &&
+        mergedOmni.shops.includes('dateks.lv') &&
+        mergedOmni.shops.includes('1a.lv'),
+      `mergeOmnibusStores must preserve shops from both tabs, got ${JSON.stringify(mergedOmni.shops)}`
+    );
+    for (const [k, entry] of Object.entries(mergedOmni.skus || {})) {
+      assert(entry.l <= today + 1, `mergeOmnibusStores left future entry.l for ${k}: ${entry.l} > ${today + 1}`);
+      let dAcc = 0;
+      for (let i = 0; i < (entry.p || []).length; i++) {
+        dAcc = i === 0 ? entry.p[i][0] : dAcc + entry.p[i][0];
+        assert(dAcc <= today + 1, `mergeOmnibusStores left tampered future day for ${k}: ${dAcc} > ${today + 1}`);
+      }
+    }
+
+    // 4. P1-7a: mergeCrossSiteOffers must NOT merge same-shop same-price items with disjoint Apple SKUs
+    const disjointMerged = mergeCrossSiteOffers(
+      [
+        makeItem('Apple iPhone 14 Pro 128GB Space Black MQ083HX/A', {
+          id: 'disjoint_a',
+          source: 'salidzini',
+          shop: 'dateks.lv',
+          price: 999,
+          skus: ['MQ083HX/A'],
+        }),
+      ],
+      [
+        makeItem('Apple iPhone 14 Pro 128GB Space Black MQ093HX/A', {
+          id: 'disjoint_b',
+          source: 'kurpirkt',
+          shop: 'dateks.lv',
+          price: 999,
+          skus: ['MQ093HX/A'],
+        }),
+      ]
+    );
+    assert(
+      disjointMerged.length === 2,
+      `Disjoint Apple SKUs MQ083HX/A vs MQ093HX/A must NOT merge, got len=${disjointMerged.length}`
+    );
+
+    // 5. P1-7b: mergeCrossSiteOffers resets _indexed/_dedupKey/_entityKey & updates source to winning offer
+    const priIndexed = makeItem('Samsung 990 PRO 2TB NVMe SSD MZ-V9P2T0BW', {
+      id: 'idx_pri',
+      source: 'salidzini',
+      shop: 'dateks.lv',
+      price: 155,
+      skus: ['MZ-V9P2T0BW'],
+      url: 'https://www.salidzini.lv/click?id=101',
+    });
+    priIndexed._indexed = true;
+    priIndexed._dedupKey = 'old';
+    priIndexed._entityKey = '';
+    const secCheaper = makeItem('Samsung 990 PRO 2TB NVMe SSD MZ-V9P2T0BW', {
+      id: 'idx_sec',
+      source: 'kurpirkt',
+      shop: 'dateks.lv',
+      price: 154,
+      skus: ['MZ-V9P2T0BW'],
+      url: 'https://www.kurpirkt.lv/out.php?pid=202',
+    });
+    const fusedRes = mergeCrossSiteOffers([priIndexed], [secCheaper]);
+    assert(fusedRes.length === 1, `Expected 1 fused item, got ${fusedRes.length}`);
+    const fusedItem = fusedRes[0];
+    assert(fusedItem._indexed === false, `Expected _indexed === false after merge, got ${fusedItem._indexed}`);
+    assert(fusedItem._dedupKey === undefined, `Expected _dedupKey === undefined after merge, got ${fusedItem._dedupKey}`);
+    assert(fusedItem._entityKey === undefined, `Expected _entityKey === undefined after merge, got ${fusedItem._entityKey}`);
+    assert(
+      fusedItem.source === 'kurpirkt' && fusedItem.price === 154,
+      `Expected winning source=kurpirkt & price=154, got source=${fusedItem.source} price=${fusedItem.price}`
+    );
+
+    // 6. P2-3: mergeSettings preserves isUsed & isVatZero on pinnedItems
+    const pinMig = mergeSettings({
+      pinnedItems: [{ id: 'u1', title: 'Used Phone', price: 200, isUsed: true, isVatZero: true }],
+    });
+    assert(
+      pinMig.pinnedItems.length === 1 &&
+        pinMig.pinnedItems[0].isUsed === true &&
+        pinMig.pinnedItems[0].isVatZero === true,
+      `Pinned item must preserve isUsed & isVatZero: ${JSON.stringify(pinMig.pinnedItems[0])}`
+    );
   });
 
   const passed = results.filter((r) => r.pass).length;

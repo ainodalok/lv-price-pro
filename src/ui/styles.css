@@ -84,7 +84,7 @@ button {
   cursor: pointer;
 }
 
-svg {
+svg:not(.lvpp-sparkline) {
   width: 16px;
   height: 16px;
   flex-shrink: 0;
@@ -1148,7 +1148,7 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .lvpp-table-row {
   display: grid;
-  grid-template-columns: 48px minmax(220px, 1fr) 154px 128px 102px 62px;
+  grid-template-columns: 48px minmax(220px, 1fr) 150px 124px 114px 94px;
   align-items: center;
   gap: 10px;
   padding: 7px 12px;
@@ -2419,4 +2419,580 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 .lvpp-drawer-backdrop.is-open {
   display: block;
+}
+
+/* ==================== v2.0.0: OMNIBUS, ANOMALIES, EU PARITY, META-SEARCH, DIFF MATRIX & ISOP CART ==================== */
+
+/* Omnibus 30d Sparkline & Badges */
+.lvpp-omnibus-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  margin-top: 3px;
+}
+.lvpp-omnibus-wrap.is-left,
+.lvpp-grid-footer .lvpp-omnibus-wrap {
+  align-items: flex-start;
+}
+svg.lvpp-sparkline {
+  flex-shrink: 0;
+  max-width: 100%;
+  display: block;
+  overflow: visible;
+  opacity: 0.94;
+}
+.lvpp-omnibus-badge,
+.lvpp-badge-omnibus-low,
+.lvpp-badge-omnibus-near,
+.lvpp-badge-omnibus-high {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.lvpp-omnibus-badge.is-low,
+.lvpp-badge-omnibus-low {
+  background: var(--green-soft);
+  color: var(--green);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+.lvpp-omnibus-badge.is-near,
+.lvpp-badge-omnibus-near {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(59, 130, 246, 0.32);
+}
+.lvpp-omnibus-badge.is-high,
+.lvpp-badge-omnibus-high {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+/* MAD Price Anomaly Badges */
+.lvpp-anomaly-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.lvpp-anomaly-badge.is-suspicious {
+  background: var(--red-soft);
+  color: var(--red);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+}
+.lvpp-anomaly-badge.is-deal {
+  background: var(--green-soft);
+  color: var(--green);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+}
+
+/* Dual-Site Source Badges (S / K / S+K) */
+.lvpp-source-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.lvpp-source-badge.is-s {
+  background: rgba(34, 197, 94, 0.16);
+  color: var(--green);
+  border: 1px solid rgba(34, 197, 94, 0.38);
+}
+.lvpp-source-badge.is-k {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+.lvpp-source-badge.is-sk {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(59, 130, 246, 0.45);
+}
+
+/* Meta-Search Status Chip */
+.lvpp-meta-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.lvpp-meta-status.is-loading {
+  border-color: rgba(59, 130, 246, 0.4);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.lvpp-meta-status.is-ready {
+  border-color: rgba(34, 197, 94, 0.38);
+  background: var(--green-soft);
+  color: var(--green);
+}
+.lvpp-meta-status.is-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.lvpp-meta-status.is-err {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: var(--red-soft);
+  color: var(--red);
+}
+@media (hover: hover) and (pointer: fine) {
+  button.lvpp-meta-status:hover {
+    filter: brightness(1.1);
+  }
+}
+
+/* External EU Price Comparison Links */
+.lvpp-ext-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.lvpp-ext-link.is-qwertz {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--amber);
+}
+@media (hover: hover) and (pointer: fine) {
+  .lvpp-ext-link:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+/* Cart Action Button on Cards */
+.lvpp-cart-btn {
+  font-size: 14px;
+  line-height: 1;
+}
+.lvpp-cart-btn.is-in-cart {
+  background: var(--green-soft);
+  border-color: rgba(34, 197, 94, 0.45);
+  color: var(--green);
+}
+@media (hover: hover) and (pointer: fine) {
+  .lvpp-cart-btn.is-in-cart:hover {
+    background: var(--green-soft);
+    border-color: var(--green);
+    color: var(--green);
+  }
+}
+
+/* Compare Modal v2 Segmented Tabs */
+.lvpp-compare-head {
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.lvpp-modal-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+.lvpp-modal-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+@media (hover: hover) and (pointer: fine) {
+  .lvpp-modal-tab:hover {
+    color: var(--text);
+    background: var(--bg-hover);
+  }
+}
+.lvpp-modal-tab.is-active {
+  background: var(--accent);
+  color: #ffffff;
+}
+@media (hover: hover) and (pointer: fine) {
+  .lvpp-modal-tab.is-active:hover {
+    background: var(--accent-hover);
+    color: #ffffff;
+  }
+}
+
+/* Transposed Diff Matrix */
+.lvpp-diff-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.lvpp-diff-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+.lvpp-diff-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.lvpp-diff-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+  min-width: 560px;
+}
+.lvpp-diff-table th,
+.lvpp-diff-table td {
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  vertical-align: top;
+  text-align: left;
+}
+.lvpp-diff-table th:last-child,
+.lvpp-diff-table td:last-child {
+  border-right: none;
+}
+.lvpp-diff-table tbody tr:last-child th,
+.lvpp-diff-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.lvpp-diff-table thead th {
+  background: var(--bg-elev);
+  font-weight: 600;
+}
+.lvpp-diff-key {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 152px;
+  min-width: 130px;
+  max-width: 170px;
+  background: var(--bg-elev);
+  color: var(--text-muted);
+  font-weight: 700;
+  font-size: 12px;
+  box-shadow: 2px 0 0 var(--border);
+}
+.lvpp-diff-table thead .lvpp-diff-key {
+  z-index: 3;
+}
+.lvpp-diff-table td.is-best {
+  background: var(--green-soft);
+}
+.lvpp-diff-head-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 165px;
+}
+.lvpp-diff-title {
+  font-size: 12.5px;
+  line-height: 1.35;
+  -webkit-line-clamp: 2;
+}
+.lvpp-diff-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* ISOP Cart & Presets */
+.lvpp-cart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.lvpp-cart-status {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-muted);
+}
+.lvpp-cart-slots {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 8px;
+}
+.lvpp-cart-slot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  min-width: 0;
+}
+.lvpp-cart-slot-info {
+  flex: 1;
+  min-width: 0;
+}
+.lvpp-cart-slot-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lvpp-isop-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lvpp-isop-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+.lvpp-isop-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.lvpp-isop-card.is-best {
+  border-color: var(--green);
+  box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.25);
+}
+.lvpp-isop-card.is-infeasible {
+  opacity: 0.72;
+  border-style: dashed;
+}
+.lvpp-isop-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+.lvpp-isop-card-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+.lvpp-isop-total {
+  font-size: 20px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  line-height: 1.2;
+}
+.lvpp-isop-card.is-best .lvpp-isop-total {
+  color: var(--green);
+}
+.lvpp-isop-savings {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--green-soft);
+  color: var(--green);
+  border: 1px solid rgba(34, 197, 94, 0.38);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.lvpp-isop-unknown {
+  color: var(--amber);
+  font-weight: 600;
+}
+.lvpp-isop-shops {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.lvpp-isop-shop-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+.lvpp-isop-shop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.lvpp-isop-shop-sub {
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.lvpp-isop-items {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 2px;
+}
+.lvpp-isop-item-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.lvpp-isop-item-line a,
+.lvpp-isop-item-line > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+@media (hover: hover) and (pointer: fine) {
+  .lvpp-isop-item-line a:hover {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+}
+.lvpp-isop-item-price {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+/* Light theme refinements for v2.0.0 surfaces */
+:host([data-theme="light"]) .lvpp-diff-table td.is-best {
+  background: rgba(21, 128, 61, 0.09);
+}
+:host([data-theme="light"]) .lvpp-isop-shop-block {
+  background: #f8fafc;
+}
+
+/* Mobile Responsive v2.0.0 (<= 760px & <= 640px) */
+@media (max-width: 760px) {
+  .lvpp-isop-presets {
+    grid-template-columns: 1fr;
+  }
+  .lvpp-diff-key {
+    width: 118px;
+    min-width: 110px;
+    font-size: 11.5px;
+    padding: 7px 8px;
+  }
+  .lvpp-diff-table th,
+  .lvpp-diff-table td {
+    padding: 7px 8px;
+  }
+  .lvpp-diff-head-card {
+    min-width: 144px;
+  }
+}
+
+@media (max-width: 640px) {
+  .lvpp-modal-head,
+  .lvpp-compare-head {
+    flex-wrap: nowrap;
+    gap: 6px;
+    padding: 10px 12px;
+  }
+  .lvpp-modal-tabs {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+  }
+  .lvpp-modal-tab {
+    flex: 1;
+    min-width: 0;
+    justify-content: center;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .lvpp-compare-head > div:last-child {
+    flex-shrink: 0;
+  }
+  .lvpp-cart-slots {
+    grid-template-columns: 1fr;
+  }
+  .lvpp-cart-toolbar {
+    gap: 8px;
+  }
+}
+
+@media (max-width: 480px) {
+  .lvpp-backdrop {
+    padding: 10px;
+  }
+  .lvpp-modal-head,
+  .lvpp-compare-head {
+    padding: 10px;
+  }
+  .lvpp-modal-tab {
+    height: auto;
+    min-height: 28px;
+    padding: 6px 6px;
+    font-size: 11.5px;
+    line-height: 1.2;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .lvpp-compare-head #lvpp-clear-pinned {
+    padding: 0 6px;
+    font-size: 11px;
+  }
 }

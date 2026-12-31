@@ -2,8 +2,14 @@
 // Zero external dependencies, zero DOM mutations, zero ES2018 lookbehinds.
 
 import { HASH_PREFIX } from '../core/constants.js';
+import { stripDiacritics } from '../core/tokenizer.js';
 
 export const HANDOFF_KEY = 'lvpp_pending_filter_v1';
+export const EU_OSS_VAT_DIVISOR = 1.0168;
+export const AMAZON_DE_FREE_SHIP_EUR = 59;
+
+const QWERTZ_DOMAIN_RE =
+  /(?:^|[^a-zа-я0-9])(?:macbook|thinkpad|ideapad|legion|yoga|probook|elitebook|pavilion|victus|zenbook|vivobook|aspire|nitro|latitude|inspiron|xps|laptop|notebook|portativais|klepjdator|keyboard|klaviatur|ноутбук|клавиатур)(?=$|[^a-zа-я0-9])/i;
 
 export function compactItemForSnapshot(it) {
   return {
@@ -66,6 +72,38 @@ export function buildAmazonUrl(item) {
 export function buildIdealoUrl(item) {
   const q = item.skus?.[0] || cleanTitleForExternal(item.title);
   return `https://www.idealo.de/preisvergleich/MainSearchProductCategory.html?q=${encodeURIComponent(q)}`;
+}
+
+export function buildGeizhalsUrl(item) {
+  const q = item?.skus?.[0] || cleanTitleForExternal(item?.title);
+  return `https://geizhals.eu/?fs=${encodeURIComponent(q)}`;
+}
+
+export function buildHagglezonUrl(item) {
+  const q = item?.skus?.[0] || cleanTitleForExternal(item?.title);
+  return `https://www.hagglezon.com/en/s/${encodeURIComponent(q)}`;
+}
+
+export function computeAmazonDeParity(effPriceEur, item = null) {
+  if (!Number.isFinite(effPriceEur) || effPriceEur <= 0) return null;
+  const deBreakEvenEur = Math.round((effPriceEur / EU_OSS_VAT_DIVISOR) * 100) / 100;
+  const deBreakEvenLabel = fmtPrice(deBreakEvenEur);
+  const freeShipEligible = deBreakEvenEur >= AMAZON_DE_FREE_SHIP_EUR;
+  const qwertzWarning = QWERTZ_DOMAIN_RE.test(stripDiacritics(item?.title || ''));
+  const shipNote = freeShipEligible
+    ? ' (бесплатная доставка в ЛВ от 59 €)'
+    : ' (учтите доставку до 59 €)';
+  const kbNote = qwertzWarning
+    ? ' · ⚠ Внимание: у DE-ноутбуков/клавиатур раскладка QWERTZ!'
+    : '';
+  const tooltip = `С учётом LV PVN 21% вместо DE 19% (÷1.0168): выгодно на Amazon.de, если цена ниже ${deBreakEvenLabel}${shipNote}${kbNote}`;
+  return {
+    deBreakEvenEur,
+    deBreakEvenLabel,
+    freeShipEligible,
+    qwertzWarning,
+    tooltip,
+  };
 }
 
 export function encodeHashFilter(filterText) {

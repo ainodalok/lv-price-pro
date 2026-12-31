@@ -1051,7 +1051,8 @@ export function applyPipeline(rawItems, state) {
     facetedItems.push(item);
   }
 
-  // Step 5: Build price histogram BEFORE manual price slider filter
+  // Step 5: Compute cohort price anomalies (Modified Z-score / MAD) & build price histogram BEFORE manual price slider filter
+  computeCohortPriceAnomalies(facetedItems);
   const histogram = buildPriceHistogram(facetedItems, includeDeliveryInPrice, effectiveDeliveryMode);
 
   // Step 6: Apply price range filter
@@ -1335,6 +1336,87 @@ function compareItems(a, b, sortBy, includeDeliveryInPrice = false) {
     default:
       return pa === pb ? 0 : pa - pb;
   }
+}
+
+/**
+ * Cohort price anomaly detector (Modified Z-score using Median + MAD).
+ * Flags suspiciously cheap listings (PVN 0% / used / refurb / bait traps) and strong genuine deals.
+ * Requires n >= 5 eligible non-sponsored, non-used, non-accessory items.
+ */
+export function computeCohortPriceAnomalies(items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { eligibleCount: 0, median: null, mad: null, suspiciousCount: 0, goodDealCount: 0 };
+  }
+
+  const eligible = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it) continue;
+    it._priceAnomaly = null;
+    if (it.isSponsored || it.isUsed || it._isAccessory) continue;
+    const p = it._effPrice !== undefined ? it._effPrice : it.price;
+    if (p == null || !Number.isFinite(p) || p <= 0) continue;
+    eligible.push({ item: it, price: p });
+  }
+
+  const n = eligible.length;
+  if (n < 5) {
+    return { eligibleCount: n, median: null, mad: null, suspiciousCount: 0, goodDealCount: 0 };
+  }
+
+  const sortedPrices = eligible.map((e) => e.price).sort((a, b) => a - b);
+  const median = medianSorted(sortedPrices);
+  if (!(median > 0)) {
+    return { eligibleCount: n, median: null, mad: null, suspiciousCount: 0, goodDealCount: 0 };
+  }
+
+  const absDevs = sortedPrices.map((p) => Math.abs(p - median)).sort((a, b) => a - b);
+  const mad = medianSorted(absDevs);
+  const roundedMedian = Math.round(median * 100) / 100;
+  const medianText = `${median.toFixed(2).replace('.', ',')} €`;
+
+  let suspiciousCount = 0;
+  let goodDealCount = 0;
+
+  for (let i = 0; i < n; i++) {
+    const { item, price: p } = eligible[i];
+    const pctDiff = ((p - median) / median) * 100;
+    const modZ = mad > 0 ? (0.6745 * (p - median)) / mad : (p < median ? -99 : 0);
+    const roundedPct = Math.round(pctDiff);
+    const roundedModZ = Math.round(modZ * 10) / 10;
+
+    if ((mad > 0 && pctDiff <= -35 && modZ < -3.0) || (mad === 0 && pctDiff <= -40)) {
+      item._priceAnomaly = {
+        kind: 'suspicious_low',
+        modZ: roundedModZ,
+        pctDiff: roundedPct,
+        median: roundedMedian,
+        label: '⚠ аномально дёшево',
+        tooltip: `Цена на ${Math.abs(roundedPct)}% ниже медианы (${medianText}) — проверьте PVN 0%, б/у, рефарб или сток`,
+      };
+      suspiciousCount++;
+    } else if (!item.isVatZero && pctDiff <= -15 && pctDiff > -35 && modZ <= -1.2) {
+      item._priceAnomaly = {
+        kind: 'good_deal',
+        modZ: roundedModZ,
+        pctDiff: roundedPct,
+        median: roundedMedian,
+        label: `${roundedPct}% к медиане`,
+        tooltip: `На ${Math.abs(roundedPct)}% выгоднее медианы выдачи (${medianText})`,
+      };
+      goodDealCount++;
+    } else {
+      item._priceAnomaly = null;
+    }
+  }
+
+  return {
+    eligibleCount: n,
+    median: roundedMedian,
+    mad: Math.round(mad * 100) / 100,
+    suspiciousCount,
+    goodDealCount,
+  };
 }
 
 /**

@@ -1,9 +1,17 @@
 // Default settings, presets, accessory rules, and unit constants
 
-export const APP_VERSION = '1.5.0';
+export const APP_VERSION = '2.0.0';
 export const RULES_VERSION = 4;
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';
+export const META_SEARCH_ORIGINS = [
+  'https://www.salidzini.lv/*',
+  'https://salidzini.lv/*',
+  'https://www.kurpirkt.lv/*',
+  'https://kurpirkt.lv/*',
+];
+export const META_PERM_STATE_KEY = 'lvpp_meta_perm_v1';
+export const META_PERM_PENDING_KEY = 'lvpp_meta_perm_pending_v1';
 
 export const DEFAULT_BLACKLIST_SUGGESTIONS = [
   'joom.com',
@@ -136,6 +144,7 @@ export const VALID_DELIVERY_MODES = ['courier', 'pickup'];
 
 export const DEFAULT_SETTINGS = {
   enabled: true,
+  metaSearchEnabled: false,
   theme: 'dark',
   viewMode: 'table',
   perPage: 100,

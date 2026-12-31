@@ -9,8 +9,22 @@ import {
   ACCESSORY_PREPOSITIONS,
   ACCESSORY_STOPWORDS,
   DEFAULT_BLACKLIST_SUGGESTIONS,
+  META_PERM_STATE_KEY,
   TRUSTED_LV_SHOPS,
 } from '../core/constants.js';
+import {
+  MAX_CART_SLOTS,
+  buildCartSlotFromItem,
+  clearCart,
+  exportCartSnapshot,
+  importCartSnapshot,
+  loadCart,
+  onCartChanged,
+  removeCartSlot,
+  saveCart,
+  updateCartSlotOffers,
+  upsertCartSlot,
+} from '../core/cartStore.js';
 import {
   canUseDesktopVerifyPopup,
   clearCfSnapshot,
@@ -19,28 +33,57 @@ import {
   peekCfPointer,
   saveCfSnapshot,
 } from '../core/cfVerify.js';
+import { checkVariantVeto } from '../core/entityResolver.js';
 import { PageLoader } from '../core/fetcher.js';
 import { clearHostCooldown, getGateStatus, subscribeGateStatus } from '../core/fetchGate.js';
-import { applyPipeline, getEffectivePrice, isDeliveryCostUnknown } from '../core/filterEngine.js';
+import {
+  applyPipeline,
+  getEffectivePrice,
+  isDeliveryCostUnknown,
+  isLikelyAccessory,
+} from '../core/filterEngine.js';
+import { solveBasketIsop } from '../core/isopSolver.js';
+import {
+  buildSecondarySearchUrl,
+  checkMetaSearchStatus,
+  fetchSecondaryAggregatorPage,
+  getMetaSearchCapabilities,
+  getSecondaryAdapter,
+  mergeCrossSiteOffers,
+  openMetaPermissionsTab,
+} from '../core/metaSearch.js';
+import {
+  exportOmnibusSnapshot,
+  getHistorySkuKeyForItem,
+  getOmnibusSeries,
+  getOmnibusStats,
+  importOmnibusSnapshot,
+  loadOmnibus,
+  recordItemsToOmnibus,
+} from '../core/omnibusStore.js';
 import { matchPtacShop } from '../core/ptacMatcher.js';
 import { extractMinPriceFromQuery, extractUpstreamQuery, parseQuery } from '../core/queryParser.js';
 import { getCachedShopLegal, loadShopLegalCache, resolveShopLegalInfo } from '../core/shopLegalCache.js';
 import { canonicalShop } from '../core/shopNormalizer.js';
+import { computeUnitPrice, extractSpecs } from '../core/specExtractor.js';
 import { StagingBuffer } from '../core/stagingBuffer.js';
 import {
   exportSettingsJson,
   loadSettings,
   onSettingsChanged,
-  parseImportedSettingsJson,
+  parseImportedBackupJson,
   saveSettings,
 } from '../core/storage.js';
-import { generateQueryVariants } from '../core/tokenizer.js';
+import { generateQueryVariants, stripDiacritics } from '../core/tokenizer.js';
 import { h, mountChildren } from './dom.js';
 import {
   HANDOFF_KEY,
   buildAmazonUrl,
+  buildGeizhalsUrl,
+  buildHagglezonUrl,
   buildIdealoUrl,
   compactItemForSnapshot,
+  computeAmazonDeParity,
   encodeHashFilter,
   fmtPrice,
   readInitialLocalFilter,
@@ -54,6 +97,7 @@ import {
   syncBootCache,
 } from './lifecycle.js';
 import { renderHistogramNode } from './priceHistogram.js';
+import { createOmnibusBadgeNode, createSparklineNode } from './sparkline.js';
 import { RowVirtualScroller } from './virtualScroller.js';
 
 const FACET_LABEL_FALLBACK = {
@@ -76,6 +120,36 @@ const FACET_LABEL_FALLBACK = {
   pack: 'Упак.',
 };
 
+const DIFF_SPEC_LABELS = {
+  ram: 'ОЗУ',
+  storage: 'Память',
+  ddr: 'DDR',
+  speed: 'Частота',
+  cl: 'Тайминг CL',
+  formFactor: 'Форм-фактор',
+  interface: 'Интерфейс',
+  diagonal: 'Диагональ',
+  refresh: 'Герцовка',
+  panel: 'Матрица',
+  res: 'Разрешение',
+  vram: 'VRAM',
+  watts: 'Мощность',
+  efficiency: 'КПД',
+  cellular: 'Связь',
+  packaging: 'Комплектация',
+  pack: 'Упаковка',
+};
+
+function formatRelativeAgeRu(ts) {
+  const diffSec = Math.max(0, Math.floor((Date.now() - Number(ts || 0)) / 1000));
+  if (diffSec < 60) return 'только что';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins} мин назад`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} ч назад`;
+  return `${Math.floor(hrs / 24)} дн. назад`;
+}
+
 function cloneFacetsMap(facets) {
   const out = Object.create(null);
   for (const [k, set] of Object.entries(facets || {})) {
@@ -94,6 +168,33 @@ function formatNewItemsRu(count) {
   if (mod10 === 1) return `${abs} новый товар`;
   if (mod10 >= 2 && mod10 <= 4) return `${abs} новых товара`;
   return `${abs} новых товаров`;
+}
+
+const CART_UNIT_COLLAPSE_RE =
+  /(\d+(?:\.\d+)?)\s+(gb|tb|mb|mhz|ghz|hz|w|mm|cm|mah|ah|kg|ml|inch)(?=$|[^a-zа-я0-9])/g;
+
+function tokenizeNormalizedWords(str) {
+  const norm = stripDiacritics(str || '').replace(CART_UNIT_COLLAPSE_RE, '$1$2');
+  const raw = norm.match(/[a-zа-я0-9]+(?:\.[0-9]+)?/g) || [];
+  const out = new Set();
+  for (let i = 0; i < raw.length; i++) {
+    const t = raw[i];
+    if (t.length >= 2 || /^\d+$/.test(t)) out.add(t);
+  }
+  return out;
+}
+
+function computeNormalizedWordOverlap(aText, bText) {
+  const a = tokenizeNormalizedWords(aText);
+  const b = tokenizeNormalizedWords(bText);
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const tok of small) {
+    if (large.has(tok)) inter++;
+  }
+  const union = a.size + b.size - inter;
+  return union > 0 ? inter / union : 0;
 }
 
 function isSameOriginShopProfileUrl(shopUrl) {
@@ -121,6 +222,9 @@ export class LvPriceProApp {
     this.initialPageNum = adapter.getCurrentPageNumber(document, this.urlObj);
     this.landedPageNum = this.initialPageNum;
 
+    this.primaryRawItems = [];
+    this.secondaryRawItems = [];
+    this.seenPrimaryIds = new Set();
     this.rawItems = [];
     this.seenRawIds = new Set();
     this.shopUrlByKey = new Map();
@@ -128,6 +232,26 @@ export class LvPriceProApp {
     this.variantsFetched = [];
     this.restoredResumeJob = null;
     this.homeRescuePtr = null;
+
+    this.cart = { v: 1, slots: [] };
+    this.activeCompareTab = 'diff';
+    this.diffOnlyMode = false;
+    this.diffSelectedIds = [];
+    this.cartRefreshBusy = false;
+    this.cartRefreshCooldownUntil = 0;
+    this.cartRefreshStatus = '';
+    this.cartRefreshTimer = null;
+    this.cartLoader = null;
+    this.unsubCart = null;
+
+    this.metaCaps = getMetaSearchCapabilities();
+    this.secondaryState = 'off';
+    this.secondaryMessage = '';
+    this.secondaryCount = 0;
+    this.secondaryUrl = '';
+    this.secondaryAbort = null;
+    this.secondaryVerifyHandle = null;
+    this.queryGenerationId = 0;
 
     this.appendRawItems(initialParsed?.items || []);
     this.totalUpstreamItems = initialParsed?.totalItems || this.rawItems.length;
@@ -194,6 +318,7 @@ export class LvPriceProApp {
     this.headerResizeObserver = null;
     this.lastPipeline = null;
     this.unsubSettings = null;
+    this.unsubMetaPerm = null;
     this.unsubGateStatus = null;
     this.cleanupVisualViewport = null;
     this.cleanupShortcuts = null;
@@ -212,6 +337,9 @@ export class LvPriceProApp {
       this.baseQuery = resumeSnap.baseQuery || this.baseQuery;
       this.initialPageNum = Math.max(1, Number(resumeSnap.initialPageNum) || 1);
 
+      this.primaryRawItems = [];
+      this.secondaryRawItems = [];
+      this.seenPrimaryIds.clear();
       this.rawItems = [];
       this.seenRawIds.clear();
       this.shopUrlByKey.clear();
@@ -295,6 +423,31 @@ export class LvPriceProApp {
     }
   }
 
+  getMergedRawItems() {
+    return this.rawItems;
+  }
+
+  syncCombinedRawItems() {
+    const useMeta = Boolean(
+      this.settings?.metaSearchEnabled &&
+      this.secondaryRawItems.length > 0 &&
+      this.secondaryState !== 'off' &&
+      this.secondaryState !== 'perm_revoked' &&
+      this.secondaryState !== 'incognito'
+    );
+    if (useMeta) {
+      this.rawItems = mergeCrossSiteOffers(this.primaryRawItems, this.secondaryRawItems);
+    } else {
+      this.rawItems = [...this.primaryRawItems];
+    }
+    this.seenRawIds = new Set();
+    for (const it of this.rawItems) {
+      if (!it) continue;
+      if (it.id) this.seenRawIds.add(it.id);
+      this.recordShopUrl(it);
+    }
+  }
+
   appendRawItems(incoming) {
     let added = 0;
     for (const it of incoming || []) {
@@ -303,18 +456,57 @@ export class LvPriceProApp {
         it.canonicalShop = canonicalShop(it.shop || '', it.shopUrl || '');
       }
       this.recordShopUrl(it);
-      if (this.seenRawIds.has(it.id)) continue;
-      this.seenRawIds.add(it.id);
-      this.rawItems.push(it);
+      if (this.seenPrimaryIds.has(it.id)) continue;
+      this.seenPrimaryIds.add(it.id);
+      this.primaryRawItems.push(it);
       added++;
     }
+    if (added > 0 || this.rawItems.length === 0) {
+      this.syncCombinedRawItems();
+    }
+    return added;
+  }
+
+  mergeIncomingSecondaryItems(incoming) {
+    if (!Array.isArray(incoming) || incoming.length === 0) return 0;
+    const byId = new Map();
+    for (const it of this.secondaryRawItems) {
+      if (it && it.id) byId.set(it.id, it);
+    }
+    let added = 0;
+    for (const it of incoming) {
+      if (!it) continue;
+      const clean = { ...it };
+      delete clean._metaOrigin;
+      if (!clean.canonicalShop) {
+        clean.canonicalShop = canonicalShop(clean.shop || '', clean.shopUrl || '');
+      }
+      if (clean.id && byId.has(clean.id)) continue;
+      if (clean.id) byId.set(clean.id, clean);
+      this.secondaryRawItems.push(clean);
+      added++;
+    }
+    this.secondaryCount = this.secondaryRawItems.length;
+    if (this.secondaryRawItems.length > 0 && this.secondaryState !== 'off') {
+      this.secondaryState = 'ready';
+    }
+    this.syncCombinedRawItems();
     return added;
   }
 
   replaceRawItems(incoming) {
     this.rawItemsEpoch++;
+    this.queryGenerationId++;
     clearTimeout(this.coalesceTimer);
     this.coalesceTimer = null;
+    this.abortSecondaryMetaSearch();
+    this.primaryRawItems = [];
+    this.secondaryRawItems = [];
+    this.seenPrimaryIds.clear();
+    this.secondaryState = 'off';
+    this.secondaryMessage = '';
+    this.secondaryCount = 0;
+    this.secondaryUrl = '';
     this.rawItems = [];
     this.seenRawIds.clear();
     this.shopUrlByKey.clear();
@@ -324,6 +516,41 @@ export class LvPriceProApp {
     this.appendRawItems(incoming);
     this.stagingBuffer.committedCount = this.rawItems.length;
     this.renderStagingPill();
+  }
+
+  recordOmnibusObservation(items, queryOverride = null) {
+    if (!Array.isArray(items) || items.length === 0 || !this.settings) return;
+    const protectedSkus = new Set();
+    for (const p of this.settings.pinnedItems || []) {
+      const k = getHistorySkuKeyForItem(p);
+      if (k) protectedSkus.add(k);
+    }
+    for (const slot of this.cart?.slots || []) {
+      if (slot?.historySkuKey) protectedSkus.add(slot.historySkuKey);
+    }
+    const accOpts = {
+      accessoryStopwords: this.settings.accessoryStopwords,
+      accessoryBrands: this.settings.accessoryBrands,
+      accessoryPrepositions: this.settings.accessoryPrepositions,
+      accessoryCategories: this.settings.accessoryCategories,
+      accessoryCheckPrepositions: this.settings.accessoryCheckPrepositions,
+      accessoryCheckCategory: this.settings.accessoryCheckCategory,
+    };
+    const effectiveQuery = queryOverride != null ? queryOverride : this.baseQuery;
+    const safeItems = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || it.isSponsored || it.isUsed || it.isVatZero || it._isAccessory || it.isAccessory) continue;
+      if (it._isAccessory === undefined && isLikelyAccessory(it, effectiveQuery, accOpts)) continue;
+      safeItems.push(it);
+    }
+    if (safeItems.length === 0) return;
+    recordItemsToOmnibus(safeItems, {
+      trustedShops: this.settings.trustedShops || [],
+      blacklistedShops: this.settings.blacklistedShops || [],
+      includeDelivery: false,
+      protectedSkus,
+    });
   }
 
   scheduleWriteHash(filterText) {
@@ -390,9 +617,11 @@ export class LvPriceProApp {
       }
     }
 
-    const [loadedSettings, loadedLegal, resumeSnap] = await Promise.all([
+    const [loadedSettings, loadedLegal, _loadedOmnibus, loadedCart, resumeSnap] = await Promise.all([
       loadSettings(),
       loadShopLegalCache(),
+      loadOmnibus(),
+      loadCart(),
       this.pageType === 'results'
         ? consumeCfSnapshot(this.adapter.id, this.urlObj, this.baseQuery)
         : Promise.resolve(null),
@@ -400,8 +629,12 @@ export class LvPriceProApp {
 
     this.settings = loadedSettings;
     this.shopLegalMap = loadedLegal instanceof Map ? loadedLegal : new Map();
+    this.cart = loadedCart || { v: 1, slots: [] };
     if (resumeSnap && resumeSnap.job) {
       this.applyRestoredSnapshot(resumeSnap);
+    }
+    if (this.pageType === 'results' && this.primaryRawItems.length > 0) {
+      this.recordOmnibusObservation(this.primaryRawItems);
     }
 
     syncBootCache(this.settings.enabled, this.settings.theme);
@@ -491,6 +724,13 @@ export class LvPriceProApp {
     window.addEventListener('pagehide', () => {
       this.verifyHandle?.cancel();
       this.verifyHandle = null;
+      this.secondaryVerifyHandle?.cancel();
+      this.secondaryVerifyHandle = null;
+      this.abortSecondaryMetaSearch();
+      this.cartLoader?.abort();
+      this.cartLoader = null;
+      clearInterval(this.cartRefreshTimer);
+      this.cartRefreshTimer = null;
       clearTimeout(this.coalesceTimer);
       this.coalesceTimer = null;
     });
@@ -510,10 +750,23 @@ export class LvPriceProApp {
       }
     });
 
+    // Cross-tab ISOP cart live sync
+    this.unsubCart = onCartChanged((nextCart) => {
+      this.cart = nextCart || { v: 1, slots: [] };
+      if (!this.overlayActive) return;
+      this.updateBadges();
+      this.syncCartButtonsInDom();
+      const compareOpen = this.shadow?.getElementById('lvpp-compare-backdrop')?.classList.contains('is-open');
+      if (compareOpen && this.activeCompareTab === 'cart') {
+        this.renderCompareModalContent();
+      }
+    });
+
     // Cross-tab & popup live sync (prevents multi-tab blacklist overwrites & toggles live from popup!)
     this.unsubSettings = onSettingsChanged((nextSettings) => {
       this.settingsRevision++;
       const prevEnabled = this.settings?.enabled;
+      const prevMeta = Boolean(this.settings?.metaSearchEnabled);
       this.settings = nextSettings;
       syncBootCache(this.settings.enabled, this.settings.theme);
       this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
@@ -524,12 +777,60 @@ export class LvPriceProApp {
       }
       if (!this.overlayActive) return;
       this.syncShellControls();
-      if (this.pageType === 'results') this.refreshView();
-      else {
+      if (this.pageType === 'results') {
+        if (!prevMeta && this.settings.metaSearchEnabled && this.metaCaps.canCrossOriginMetaFetch && this.baseQuery) {
+          this.maybeStartSecondaryMetaSearch({ userInitiated: true });
+        } else if (prevMeta && !this.settings.metaSearchEnabled) {
+          this.stopSecondaryMetaSearch({ clearData: true });
+        }
+        this.refreshView();
+      } else {
         this.renderHomeSavedSearches();
         this.updateBadges();
       }
     });
+
+    // Live sync for S+K optional host permissions granted/revoked while tab is open
+    if (this.metaCaps.canCrossOriginMetaFetch) {
+      const storageChanged =
+        (typeof browser !== 'undefined' && browser?.storage?.onChanged) ||
+        (typeof chrome !== 'undefined' && chrome?.storage?.onChanged) ||
+        null;
+      if (storageChanged && typeof storageChanged.addListener === 'function') {
+        const onMetaPermChanged = (changes, area) => {
+          if (area !== 'local') return;
+          const newVal = changes?.[META_PERM_STATE_KEY]?.newValue;
+          if (!newVal || typeof newVal !== 'object') return;
+          if (newVal.granted === true) {
+            if (
+              this.overlayActive &&
+              this.pageType === 'results' &&
+              this.settings?.metaSearchEnabled &&
+              (this.secondaryState === 'perm_revoked' || this.secondaryState === 'off')
+            ) {
+              this.loadSecondaryMetaSearch({ userInitiated: true, forceRefresh: true });
+            }
+          } else if (newVal.granted === false) {
+            this.stopSecondaryMetaSearch({ clearData: true });
+            this.secondaryRawItems = [];
+            this.secondaryState = this.settings?.metaSearchEnabled ? 'perm_revoked' : 'off';
+            this.secondaryMessage = this.settings?.metaSearchEnabled ? 'Разрешение отозвано' : '';
+            this.syncCombinedRawItems();
+            if (this.overlayActive && this.pageType === 'results') {
+              this.refreshView();
+            }
+          }
+        };
+        storageChanged.addListener(onMetaPermChanged);
+        this.unsubMetaPerm = () => {
+          try {
+            storageChanged.removeListener(onMetaPermChanged);
+          } catch {
+            // ignore
+          }
+        };
+      }
+    }
 
     if (this.settings.enabled) {
       this.enableOverlay();
@@ -540,9 +841,15 @@ export class LvPriceProApp {
 
   async handleBfCacheRestore() {
     try {
-      const [latestSettings, latestLegal] = await Promise.all([loadSettings(), loadShopLegalCache()]);
+      const [latestSettings, latestLegal, _latestOmni, latestCart] = await Promise.all([
+        loadSettings(),
+        loadShopLegalCache(),
+        loadOmnibus(),
+        loadCart(),
+      ]);
       this.settings = latestSettings;
       this.shopLegalMap = latestLegal instanceof Map ? latestLegal : new Map();
+      this.cart = latestCart || { v: 1, slots: [] };
       syncBootCache(this.settings.enabled, this.settings.theme);
       this.hostEl?.setAttribute('data-theme', this.settings.theme || 'dark');
       this.gateStatus = getGateStatus(this.urlObj.hostname);
@@ -645,6 +952,15 @@ export class LvPriceProApp {
         this.didInitialAutoPreload = true;
         this.startAutoPreload();
       }
+
+      if (
+        this.settings.metaSearchEnabled &&
+        this.metaCaps.canCrossOriginMetaFetch &&
+        this.baseQuery &&
+        this.secondaryState === 'off'
+      ) {
+        this.maybeStartSecondaryMetaSearch({ userInitiated: false });
+      }
     }
   }
 
@@ -662,14 +978,22 @@ export class LvPriceProApp {
     this.visibilityResumeTimer = null;
     clearTimeout(this.coalesceTimer);
     this.coalesceTimer = null;
+    clearInterval(this.cartRefreshTimer);
+    this.cartRefreshTimer = null;
     this.headerResizeObserver?.disconnect();
     this.headerResizeObserver = null;
     this.gridResizeObserver?.disconnect();
     this.gridResizeObserver = null;
     this.destroyVirtualScroller();
     this.loader.abort();
+    this.abortSecondaryMetaSearch();
+    this.cartLoader?.abort();
+    this.cartLoader = null;
+    this.cartRefreshBusy = false;
     this.verifyHandle?.cancel();
     this.verifyHandle = null;
+    this.secondaryVerifyHandle?.cancel();
+    this.secondaryVerifyHandle = null;
     this.zoom?.hidePopover();
     this.zoom?.closeLightbox();
     const restoreBtn = h(
@@ -688,6 +1012,25 @@ export class LvPriceProApp {
       ' Включить LV Price Pro'
     );
     mountChildren(this.container, restoreBtn);
+  }
+
+  unmount() {
+    this.queryGenerationId++;
+    this.disableOverlay();
+    this.unsubCart?.();
+    this.unsubCart = null;
+    this.unsubSettings?.();
+    this.unsubSettings = null;
+    this.unsubMetaPerm?.();
+    this.unsubMetaPerm = null;
+    this.unsubGateStatus?.();
+    this.unsubGateStatus = null;
+    this.cleanupShortcuts?.();
+    this.cleanupShortcuts = null;
+    this.cleanupVisualViewport?.();
+    this.cleanupVisualViewport = null;
+    this.hostEl?.remove();
+    this.hostEl = null;
   }
 
   async persistSettings() {
@@ -909,6 +1252,9 @@ export class LvPriceProApp {
     const raw = String(rawInput || '').trim();
     if (!raw) return;
 
+    this.queryGenerationId++;
+    this.abortSecondaryMetaSearch();
+
     const parsed = parseQuery(raw);
     const upstream = extractUpstreamQuery(raw);
     if (!upstream) {
@@ -1017,6 +1363,13 @@ export class LvPriceProApp {
             icon('star'),
             ' Отложенные (',
             h('span', { id: 'lvpp-compare-cnt' }, this.settings.pinnedItems.length),
+            ')'
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'lvpp-btn', dataset: { action: 'open-cart' }, id: 'lvpp-cart-btn', title: 'Корзина (оптимизатор доставки ISOP)' },
+            '🛒 Корзина (',
+            h('span', { id: 'lvpp-cart-badge' }, this.cart.slots.length),
             ')'
           ),
           h(
@@ -1288,6 +1641,12 @@ export class LvPriceProApp {
             icon('star'),
             ' ',
             h('span', { id: 'lvpp-compare-cnt' }, this.settings.pinnedItems.length)
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'lvpp-btn', dataset: { action: 'open-cart' }, id: 'lvpp-cart-btn', title: 'Корзина (оптимизатор доставки ISOP)' },
+            '🛒 ',
+            h('span', { id: 'lvpp-cart-badge' }, this.cart.slots.length)
           ),
           h(
             'button',
@@ -1702,14 +2061,41 @@ export class LvPriceProApp {
       { className: 'lvpp-backdrop', id: 'lvpp-compare-backdrop' },
       h(
         'div',
-        { className: 'lvpp-modal', style: { maxWidth: '780px' } },
+        { className: 'lvpp-modal lvpp-compare-modal', style: { maxWidth: '920px' } },
         h(
           'div',
-          { className: 'lvpp-modal-head' },
-          h('h3', null, 'Отложенные / Сравнение'),
+          { className: 'lvpp-modal-head lvpp-compare-head' },
           h(
             'div',
-            { style: { display: 'flex', gap: '6px' } },
+            { className: 'lvpp-modal-tabs', role: 'tablist' },
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                className: `lvpp-modal-tab ${this.activeCompareTab === 'diff' ? 'is-active' : ''}`,
+                id: 'lvpp-tab-diff',
+                dataset: { compareTab: 'diff' },
+              },
+              'Сравнить (Diff) · ',
+              h('span', { id: 'lvpp-tab-diff-cnt' }, this.settings.pinnedItems.length)
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                className: `lvpp-modal-tab ${this.activeCompareTab === 'cart' ? 'is-active' : ''}`,
+                id: 'lvpp-tab-cart',
+                dataset: { compareTab: 'cart' },
+              },
+              'Корзина (ISOP) · ',
+              h('span', { id: 'lvpp-tab-cart-cnt' }, this.cart.slots.length)
+            )
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
             h('button', { type: 'button', className: 'lvpp-btn lvpp-btn-sm lvpp-btn-danger', id: 'lvpp-clear-pinned' }, 'Очистить всё'),
             h('button', { type: 'button', className: 'lvpp-btn lvpp-btn-sm', dataset: { closeModal: 'compare' } }, '✕')
           )
@@ -1759,7 +2145,11 @@ export class LvPriceProApp {
     });
 
     this.shadow.querySelector('[data-action="open-compare"]')?.addEventListener('click', () => {
-      this.openCompareModal();
+      this.openCompareModal('diff');
+    });
+
+    this.shadow.querySelector('[data-action="open-cart"]')?.addEventListener('click', () => {
+      this.openCompareModal('cart');
     });
   }
 
@@ -2212,6 +2602,14 @@ export class LvPriceProApp {
         return;
       }
 
+      const cartBtn = e.target.closest('[data-cart-id]');
+      if (cartBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        await this.toggleCartItem(cartBtn.getAttribute('data-cart-id'), cartBtn);
+        return;
+      }
+
       const skuBtn = e.target.closest('[data-sku-search]');
       if (skuBtn) {
         e.preventDefault();
@@ -2289,6 +2687,15 @@ export class LvPriceProApp {
 
     // Quick chips delegated events
     this.shadow.getElementById('lvpp-chips-mount')?.addEventListener('click', async (e) => {
+      if (e.target.closest('#lvpp-meta-search-chip')) {
+        await this.toggleMetaSearch();
+        return;
+      }
+      const metaActionBtn = e.target.closest('[data-meta-action]');
+      if (metaActionBtn) {
+        await this.handleMetaStatusAction(metaActionBtn.getAttribute('data-meta-action'));
+        return;
+      }
       if (e.target.closest('#lvpp-variants-btn')) {
         await this.fetchSmartVariants();
         return;
@@ -2336,6 +2743,16 @@ export class LvPriceProApp {
       const bg = this.shadow.getElementById(`lvpp-${which}-backdrop`);
       bg?.addEventListener('click', (e) => {
         if (e.target === bg) bg.classList.remove('is-open');
+      });
+    });
+
+    this.shadow.querySelectorAll('[data-compare-tab]').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        const nextTab = tabBtn.getAttribute('data-compare-tab');
+        if (nextTab === 'diff' || nextTab === 'cart') {
+          this.activeCompareTab = nextTab;
+          this.renderCompareModalContent();
+        }
       });
     });
 
@@ -2484,11 +2901,16 @@ export class LvPriceProApp {
     this.loader.setBaseUrl(this.urlObj.href);
     this.loader.markPageLoaded(1);
     this.replaceRawItems(step1.parsed.items || []);
+    this.recordOmnibusObservation(this.primaryRawItems);
     this.totalUpstreamPages = Math.max(1, step1.parsed.totalPages || 1);
     if (step1.parsed.totalItems != null) this.totalUpstreamItems = step1.parsed.totalItems;
     if (step1.parsed.siteLowPrice != null) this.siteLowPrice = step1.parsed.siteLowPrice;
     if (step1.parsed.siteHighPrice != null) this.siteHighPrice = step1.parsed.siteHighPrice;
     this.refreshView();
+
+    if (this.settings.metaSearchEnabled && this.metaCaps.canCrossOriginMetaFetch && this.baseQuery) {
+      this.maybeStartSecondaryMetaSearch({ userInitiated: false });
+    }
 
     // Respect autoLoadPages === 1; otherwise fetch up to 2 extra pages at the new server floor
     const desiredTotal = Math.min(this.totalUpstreamPages, Math.max(1, Math.min(3, this.settings.autoLoadPages || 1)));
@@ -2530,6 +2952,7 @@ export class LvPriceProApp {
       (parsed, pageNum) => {
         if (parsed.items?.length) {
           this.appendRawItems(parsed.items);
+          this.recordOmnibusObservation(parsed.items);
           this.stagingBuffer.committedCount = this.rawItems.length;
         }
         if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) {
@@ -2632,7 +3055,11 @@ export class LvPriceProApp {
   }
 
   buildResumeSnapshotPayload(job) {
-    const allItems = [...this.rawItems, ...this.stagingBuffer.stagedItems];
+    const secId = getSecondaryAdapter(this.adapter).id;
+    const primaryStaged = this.stagingBuffer.stagedItems.filter(
+      (it) => it && it._metaOrigin !== 'secondary' && it.source !== secId
+    );
+    const allItems = [...this.primaryRawItems, ...primaryStaged];
     return {
       ts: Date.now(),
       site: this.adapter.id,
@@ -2774,12 +3201,17 @@ export class LvPriceProApp {
       this.loader.setBaseUrl(this.urlObj.href);
       this.loader.markPageLoaded(1);
       this.replaceRawItems(parsed?.items || []);
+      this.recordOmnibusObservation(this.primaryRawItems);
       this.totalUpstreamPages = Math.max(1, parsed?.totalPages || 1);
       if (parsed?.totalItems != null) this.totalUpstreamItems = parsed.totalItems;
       if (parsed?.siteLowPrice != null) this.siteLowPrice = parsed.siteLowPrice;
       if (parsed?.siteHighPrice != null) this.siteHighPrice = parsed.siteHighPrice;
       this.refreshView();
       this.showToast('Проверка пройдена — продолжаем загрузку...');
+
+      if (this.settings.metaSearchEnabled && this.metaCaps.canCrossOriginMetaFetch && this.baseQuery) {
+        this.maybeStartSecondaryMetaSearch({ userInitiated: false });
+      }
 
       const desiredTotal = Math.min(
         this.totalUpstreamPages,
@@ -2825,6 +3257,7 @@ export class LvPriceProApp {
         this.loader.markPageLoaded(failedPageNum);
       }
       this.appendRawItems(parsed.items);
+      this.recordOmnibusObservation(parsed.items);
       this.stagingBuffer.committedCount = this.rawItems.length;
       if (!this.serverPageCapReached && parsed.totalPages > this.totalUpstreamPages) {
         this.totalUpstreamPages = parsed.totalPages;
@@ -3046,7 +3479,25 @@ export class LvPriceProApp {
   flushStagedSilently() {
     if (!this.stagingBuffer || this.stagingBuffer.stagedItems.length === 0) return 0;
     const staged = this.stagingBuffer.flush();
-    this.appendRawItems(staged);
+    const secId = getSecondaryAdapter(this.adapter).id;
+    const priBatch = [];
+    const secBatch = [];
+    for (const it of staged) {
+      if (!it) continue;
+      if (it._metaOrigin === 'secondary' || it.source === secId) {
+        secBatch.push(it);
+      } else {
+        priBatch.push(it);
+      }
+    }
+    if (priBatch.length > 0) {
+      this.appendRawItems(priBatch);
+      this.recordOmnibusObservation(priBatch);
+    }
+    if (secBatch.length > 0) {
+      this.mergeIncomingSecondaryItems(secBatch);
+      this.recordOmnibusObservation(secBatch);
+    }
     this.stagingBuffer.committedCount = this.rawItems.length;
     this.renderStagingPill();
     return staged.length;
@@ -3101,7 +3552,16 @@ export class LvPriceProApp {
       currentMin != null && Number.isFinite(currentMin) && minStagedPrice !== null && minStagedPrice < currentMin
         ? Math.round((currentMin - minStagedPrice) * 100) / 100
         : 0;
-    const parts = [`↑ +${formatNewItemsRu(visibleCount)}`];
+    const secAdapter = getSecondaryAdapter(this.adapter);
+    const hasStagedSecondary = rawStaged.some(
+      (it) => it && (it._metaOrigin === 'secondary' || it.source === secAdapter.id)
+    );
+    const secShort = secAdapter.id === 'kurpirkt' ? 'KurPirkt' : 'Salidzini';
+    const parts = [
+      hasStagedSecondary
+        ? `↑ +${formatNewItemsRu(visibleCount)} (${secShort})`
+        : `↑ +${formatNewItemsRu(visibleCount)}`,
+    ];
     if (cheaperBy > 0.01) {
       parts.push(`дешевле на ${fmtPrice(cheaperBy)}`);
     }
@@ -3151,6 +3611,7 @@ export class LvPriceProApp {
       pagesSinceRender = 0;
       if (this.stagingBuffer.stagedItems.length === 0 && checkAutoMerge(batch, pageNum)) {
         this.appendRawItems(batch);
+        this.recordOmnibusObservation(batch);
         this.stagingBuffer.committedCount = this.rawItems.length;
         lastRenderTs = Date.now();
         this.refreshView();
@@ -3175,7 +3636,7 @@ export class LvPriceProApp {
           }
 
           const incoming = (parsed.items || []).filter(
-            (it) => it && it.id && !this.seenRawIds.has(it.id)
+            (it) => it && it.id && !this.seenPrimaryIds.has(it.id)
           );
           if (incoming.length === 0) {
             this.renderToolbarStats();
@@ -3195,9 +3656,11 @@ export class LvPriceProApp {
               this.coalesceTimer = null;
               if (coalescedItems.length > 0) {
                 this.appendRawItems(coalescedItems);
+                this.recordOmnibusObservation(coalescedItems);
                 coalescedItems = [];
               }
               this.appendRawItems(incoming);
+              this.recordOmnibusObservation(incoming);
               this.stagingBuffer.committedCount = this.rawItems.length;
               pagesSinceRender = 0;
               lastRenderTs = Date.now();
@@ -3299,7 +3762,7 @@ export class LvPriceProApp {
       this.baseQuery,
       (parsed) => {
         const incoming = (parsed?.items || []).filter(
-          (it) => it && it.id && !this.seenRawIds.has(it.id)
+          (it) => it && it.id && !this.seenPrimaryIds.has(it.id)
         );
         if (incoming.length === 0) return;
         const canAuto =
@@ -3315,6 +3778,7 @@ export class LvPriceProApp {
           });
         if (canAuto) {
           this.appendRawItems(incoming);
+          this.recordOmnibusObservation(incoming);
           this.stagingBuffer.committedCount = this.rawItems.length;
           this.refreshView();
         } else {
@@ -3352,6 +3816,265 @@ export class LvPriceProApp {
       this.showToast(`Загружены варианты: ${res.variants.map((v) => `«${v}»`).join(', ')}`);
     } else if (!res.stoppedByError && !res.aborted) {
       this.showToast('Все варианты уже загружены');
+    }
+    this.renderQuickChips();
+  }
+
+  // ==================== OPT-IN DUAL-SITE META-SEARCH (S + K) ====================
+
+  abortSecondaryMetaSearch() {
+    if (this.secondaryAbort) {
+      try {
+        this.secondaryAbort.abort();
+      } catch {
+        // ignore
+      }
+      this.secondaryAbort = null;
+    }
+  }
+
+  stopSecondaryMetaSearch({ clearData = true } = {}) {
+    this.abortSecondaryMetaSearch();
+    this.secondaryVerifyHandle?.cancel();
+    this.secondaryVerifyHandle = null;
+    if (clearData) {
+      this.secondaryRawItems = [];
+      this.secondaryCount = 0;
+      this.secondaryState = 'off';
+      this.secondaryMessage = '';
+      this.secondaryUrl = '';
+      if (this.stagingBuffer?.stagedItems?.length > 0) {
+        const secId = getSecondaryAdapter(this.adapter).id;
+        const kept = this.stagingBuffer.stagedItems.filter(
+          (it) => it && it._metaOrigin !== 'secondary' && it.source !== secId
+        );
+        this.stagingBuffer.clear();
+        if (kept.length > 0) this.stagingBuffer.stage(kept, 'primary');
+        this.renderStagingPill();
+      }
+      this.syncCombinedRawItems();
+    }
+  }
+
+  async toggleMetaSearch() {
+    if (!this.metaCaps.canCrossOriginMetaFetch) return;
+    const isCurrentlyActive = Boolean(
+      this.settings.metaSearchEnabled &&
+      this.secondaryState !== 'perm_revoked' &&
+      this.secondaryState !== 'incognito'
+    );
+
+    if (isCurrentlyActive) {
+      this.settings.metaSearchEnabled = false;
+      this.stopSecondaryMetaSearch({ clearData: true });
+      await this.persistSettings();
+      this.refreshView();
+      return;
+    }
+
+    const st = await checkMetaSearchStatus();
+    if (st.incognito) {
+      this.secondaryState = 'incognito';
+      this.secondaryMessage = 'Отключено в приватном окне';
+      this.renderQuickChips();
+      this.showToast('Общий поиск S+K отключён в приватном окне для изоляции cookies');
+      return;
+    }
+    if (!st.granted) {
+      this.secondaryState = 'perm_revoked';
+      this.secondaryMessage = 'Требуется разрешение';
+      this.renderQuickChips();
+      await openMetaPermissionsTab();
+      this.showToast('Откройте вкладку разрешений и подтвердите доступ для Salidzini + KurPirkt', null, 6000);
+      return;
+    }
+
+    this.settings.metaSearchEnabled = true;
+    await this.persistSettings();
+    this.renderQuickChips();
+    await this.loadSecondaryMetaSearch({ userInitiated: true });
+  }
+
+  async maybeStartSecondaryMetaSearch({ userInitiated = false } = {}) {
+    if (
+      !this.settings?.metaSearchEnabled ||
+      !this.metaCaps.canCrossOriginMetaFetch ||
+      !this.baseQuery ||
+      this.pageType !== 'results' ||
+      !this.overlayActive
+    ) {
+      return;
+    }
+
+    const st = await checkMetaSearchStatus();
+    if (!this.overlayActive || !this.settings?.metaSearchEnabled) return;
+    if (st.incognito) {
+      this.secondaryState = 'incognito';
+      this.secondaryMessage = 'Приватное окно';
+      this.renderQuickChips();
+      return;
+    }
+    if (!st.granted) {
+      this.secondaryState = 'perm_revoked';
+      this.secondaryMessage = 'Разрешение отозвано';
+      this.renderQuickChips();
+      return;
+    }
+
+    const secAdapter = getSecondaryAdapter(this.adapter);
+    const secHost = secAdapter.id === 'kurpirkt' ? 'www.kurpirkt.lv' : 'www.salidzini.lv';
+    const secGate = getGateStatus(secHost);
+    if (!userInitiated && (this.gateStatus?.gentleMode || secGate?.gentleMode)) {
+      this.secondaryState = 'gentle';
+      this.secondaryMessage = 'Щадящий режим (нажмите для запуска)';
+      this.renderQuickChips();
+      return;
+    }
+
+    await this.loadSecondaryMetaSearch({ userInitiated });
+  }
+
+  async handleMetaStatusAction(action) {
+    if (action === 'perms') {
+      await openMetaPermissionsTab();
+      this.showToast('Откройте вкладку разрешений и подтвердите доступ для Salidzini + KurPirkt', null, 6000);
+      return;
+    }
+    const secAdapter = getSecondaryAdapter(this.adapter);
+    const defaultSecHost = secAdapter.id === 'kurpirkt' ? 'www.kurpirkt.lv' : 'www.salidzini.lv';
+    const targetUrl =
+      this.secondaryUrl || buildSecondarySearchUrl(this.adapter, this.baseQuery, this.serverMinPrice);
+    let secHost = defaultSecHost;
+    if (targetUrl) {
+      try {
+        secHost = new URL(targetUrl).hostname.toLowerCase() || defaultSecHost;
+      } catch {
+        secHost = defaultSecHost;
+      }
+    }
+    if (action === 'challenge') {
+      if (!targetUrl) return;
+      if (canUseDesktopVerifyPopup()) {
+        this.secondaryVerifyHandle?.cancel();
+        this.secondaryVerifyHandle = openVerifyPopup(targetUrl, secAdapter.id, {
+          onPopupBlocked: () => {
+            this.secondaryVerifyHandle = null;
+            clearHostCooldown(secHost);
+            window.open(targetUrl, '_blank', 'noopener,noreferrer');
+          },
+          onCleared: () => {
+            this.secondaryVerifyHandle = null;
+            clearHostCooldown(secHost);
+            this.loadSecondaryMetaSearch({ userInitiated: true, forceRefresh: true });
+          },
+          onManualClose: ({ elapsedMs }) => {
+            this.secondaryVerifyHandle = null;
+            if (elapsedMs >= 1500 && this.overlayActive && this.settings?.metaSearchEnabled) {
+              clearHostCooldown(secHost);
+              this.loadSecondaryMetaSearch({ userInitiated: true, forceRefresh: true });
+            }
+          },
+        });
+      } else {
+        clearHostCooldown(secHost);
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        this.showToast(`Пройдите проверку на ${secAdapter.name}, затем нажмите статус S+K для повтора`, null, 6000);
+      }
+      return;
+    }
+    if (action === 'retry') {
+      clearHostCooldown(secHost);
+      await this.loadSecondaryMetaSearch({ userInitiated: true, forceRefresh: true });
+    }
+  }
+
+  async loadSecondaryMetaSearch({ userInitiated = false, forceRefresh = false } = {}) {
+    if (!this.metaCaps.canCrossOriginMetaFetch || !this.baseQuery || this.pageType !== 'results') return;
+
+    this.abortSecondaryMetaSearch();
+    const genId = this.queryGenerationId;
+    const ctrl = new AbortController();
+    this.secondaryAbort = ctrl;
+
+    const secAdapter = getSecondaryAdapter(this.adapter);
+    this.secondaryState = 'loading';
+    this.secondaryMessage = `Загрузка ${secAdapter.name}...`;
+    this.secondaryUrl = buildSecondarySearchUrl(this.adapter, this.baseQuery, this.serverMinPrice);
+    this.renderQuickChips();
+
+    const res = await fetchSecondaryAggregatorPage({
+      primaryAdapter: this.adapter,
+      query: this.baseQuery,
+      serverMinPrice: this.serverMinPrice,
+      pageNum: 1,
+      signal: ctrl.signal,
+      isUserInitiated: userInitiated,
+      forceRefresh,
+    });
+
+    if (genId !== this.queryGenerationId || ctrl.signal.aborted || !this.overlayActive) {
+      return;
+    }
+    if (this.secondaryAbort === ctrl) {
+      this.secondaryAbort = null;
+    }
+
+    if (res.ok) {
+      const freshItems = Array.isArray(res.items) ? res.items : [];
+      this.secondaryCount = freshItems.length;
+      this.secondaryUrl = res.finalUrl || this.secondaryUrl;
+      this.secondaryState = 'ready';
+      this.secondaryMessage = '';
+
+      if (freshItems.length > 0) {
+        this.recordOmnibusObservation(freshItems);
+      }
+
+      const zoomOpen = Boolean(
+        typeof this.zoom?.isOpen === 'function' ? this.zoom.isOpen() : this.zoom?.isOpen
+      );
+      const canAutoMerge =
+        !zoomOpen &&
+        (userInitiated ||
+          this.stagingBuffer.shouldAutoMerge({
+            incomingItems: freshItems,
+            committedItems: this.lastPipeline?.items || [],
+            sortBy: this.settings.sortBy,
+            scrollY: window.scrollY || 0,
+            zoomOpen,
+            pageNum: 1,
+            source: 'secondary',
+          }));
+
+      if (canAutoMerge) {
+        this.secondaryRawItems = freshItems;
+        this.syncCombinedRawItems();
+        this.stagingBuffer.committedCount = this.rawItems.length;
+        this.refreshView();
+      } else if (freshItems.length > 0) {
+        const tagged = freshItems.map((it) => ({ ...it, _metaOrigin: 'secondary' }));
+        this.stagingBuffer.stage(tagged, res.secondarySiteName || secAdapter.name);
+        this.renderStagingPill();
+        this.renderQuickChips();
+        this.renderToolbarStats();
+      } else {
+        this.renderQuickChips();
+      }
+      return;
+    }
+
+    this.secondaryUrl = res.finalUrl || this.secondaryUrl;
+    this.secondaryMessage = res.message || '';
+    if (res.isChallenge) {
+      this.secondaryState = 'challenge';
+    } else if (res.isRateLimit) {
+      this.secondaryState = 'rate_limited';
+    } else if (res.errorCode === 'PERMISSION_REVOKED') {
+      this.secondaryState = 'perm_revoked';
+    } else if (res.errorCode === 'INCOGNITO_DISABLED') {
+      this.secondaryState = 'incognito';
+    } else {
+      this.secondaryState = 'error';
     }
     this.renderQuickChips();
   }
@@ -3841,8 +4564,126 @@ export class LvPriceProApp {
             )
         : null;
 
+    const secAdapter = getSecondaryAdapter(this.adapter);
+    const secShort = secAdapter.id === 'kurpirkt' ? 'KurPirkt' : 'Salidzini';
+    const metaActive = Boolean(
+      this.settings.metaSearchEnabled &&
+      this.secondaryState !== 'perm_revoked' &&
+      this.secondaryState !== 'incognito'
+    );
+    const metaSearchChip = this.metaCaps.canCrossOriginMetaFetch
+      ? h(
+          'button',
+          {
+            type: 'button',
+            className: `lvpp-chip lvpp-meta-chip ${metaActive ? 'is-on is-active' : ''}`,
+            id: 'lvpp-meta-search-chip',
+            title: 'Объединить выдачу Salidzini.lv + KurPirkt.lv в одной таблице',
+            'aria-pressed': String(metaActive),
+          },
+          'S + K (оба сайта)'
+        )
+      : null;
+
+    let metaStatusChip = null;
+    if (this.metaCaps.canCrossOriginMetaFetch && this.secondaryState !== 'off') {
+      if (this.secondaryState === 'loading') {
+        metaStatusChip = h(
+          'span',
+          {
+            className: 'lvpp-meta-status is-loading',
+            id: 'lvpp-meta-status-chip',
+            title: this.secondaryMessage || `Загрузка ${secAdapter.name}`,
+          },
+          `S+K: загрузка ${secShort}…`
+        );
+      } else if (this.secondaryState === 'ready') {
+        metaStatusChip = h(
+          'span',
+          {
+            className: 'lvpp-meta-status is-ready',
+            id: 'lvpp-meta-status-chip',
+            title: `Добавлено с ${secAdapter.name}: ${this.secondaryCount}`,
+          },
+          `+${this.secondaryCount} с ${secShort}`
+        );
+      } else if (this.secondaryState === 'gentle') {
+        metaStatusChip = h(
+          'button',
+          {
+            type: 'button',
+            className: 'lvpp-meta-status is-warn',
+            id: 'lvpp-meta-status-chip',
+            dataset: { metaAction: 'retry' },
+            title: 'Нажмите, чтобы запустить добор со второго сайта вручную',
+          },
+          'S+K: Щадящий режим (запустить)'
+        );
+      } else if (this.secondaryState === 'challenge') {
+        metaStatusChip = h(
+          'button',
+          {
+            type: 'button',
+            className: 'lvpp-meta-status is-warn',
+            id: 'lvpp-meta-status-chip',
+            dataset: { metaAction: 'challenge' },
+            title: this.secondaryMessage || `Пройдите проверку на ${secAdapter.name}`,
+          },
+          `⚠ ${secShort}: пройти проверку ↗`
+        );
+      } else if (this.secondaryState === 'rate_limited') {
+        metaStatusChip = h(
+          'button',
+          {
+            type: 'button',
+            className: 'lvpp-meta-status is-warn',
+            id: 'lvpp-meta-status-chip',
+            dataset: { metaAction: 'retry' },
+            title: this.secondaryMessage || `${secAdapter.name} ограничил частоту запросов`,
+          },
+          `⏳ ${secShort}: лимит (повторить)`
+        );
+      } else if (this.secondaryState === 'perm_revoked') {
+        metaStatusChip = h(
+          'button',
+          {
+            type: 'button',
+            className: 'lvpp-meta-status is-err',
+            id: 'lvpp-meta-status-chip',
+            dataset: { metaAction: 'perms' },
+            title: 'Нужно подтвердить доступ к salidzini.lv и kurpirkt.lv',
+          },
+          '🔒 S+K: выдать доступ'
+        );
+      } else if (this.secondaryState === 'incognito') {
+        metaStatusChip = h(
+          'span',
+          {
+            className: 'lvpp-meta-status is-warn',
+            id: 'lvpp-meta-status-chip',
+            title: 'Общий поиск S+K отключён в приватном окне для изоляции cookies',
+          },
+          'S+K: приватное окно'
+        );
+      } else if (this.secondaryState === 'error') {
+        metaStatusChip = h(
+          'button',
+          {
+            type: 'button',
+            className: 'lvpp-meta-status is-err',
+            id: 'lvpp-meta-status-chip',
+            dataset: { metaAction: 'retry' },
+            title: this.secondaryMessage || `Ошибка загрузки ${secAdapter.name}`,
+          },
+          `⚠ ${secShort}: ошибка (повторить)`
+        );
+      }
+    }
+
     mountChildren(
       mount,
+      metaSearchChip,
+      metaStatusChip,
       makeChip('hideSponsored', 'Без рекламы', 'Скрыть рекламные карточки (Reklama / Ieskaties)', st.sponsoredCount),
       makeChip('hideAccessories', 'Без аксессуаров', 'Скрыть чехлы, стёкла, кабели и аксессуары (настраивается в Настройках)', accDispCount, true),
       makeChip('hideUsed', 'Без б/у', 'Скрыть б/у и восстановленные товары (Lietots)', st.usedCount),
@@ -4631,6 +5472,54 @@ export class LvPriceProApp {
     if (item.isSponsored) {
       nodes.push(h('span', { className: 'lvpp-badge lvpp-badge-amber' }, 'Реклама'));
     }
+    if (
+      Array.isArray(item.mergedSources) &&
+      (item.mergedSources.length > 1 || item.source !== this.adapter.id || this.secondaryState === 'ready')
+    ) {
+      if (item.mergedSources.length > 1) {
+        nodes.push(
+          h(
+            'span',
+            {
+              className: 'lvpp-source-badge is-sk',
+              title: 'Найдено на обоих: Salidzini.lv + KurPirkt.lv',
+            },
+            'S+K'
+          )
+        );
+      } else if (item.source === 'salidzini') {
+        nodes.push(
+          h('span', { className: 'lvpp-source-badge is-s', title: 'Источник: Salidzini.lv' }, 'S')
+        );
+      } else {
+        nodes.push(
+          h('span', { className: 'lvpp-source-badge is-k', title: 'Источник: KurPirkt.lv' }, 'K')
+        );
+      }
+    }
+    if (item._priceAnomaly?.kind === 'suspicious_low') {
+      nodes.push(
+        h(
+          'span',
+          {
+            className: 'lvpp-anomaly-badge is-suspicious',
+            title: item._priceAnomaly.tooltip || 'Подозрительно низкая цена относительно медианы',
+          },
+          '⚠ аномально дёшево'
+        )
+      );
+    } else if (item._priceAnomaly?.kind === 'good_deal') {
+      nodes.push(
+        h(
+          'span',
+          {
+            className: 'lvpp-anomaly-badge is-deal',
+            title: item._priceAnomaly.tooltip || 'Выгодная цена относительно медианы',
+          },
+          item._priceAnomaly.label
+        )
+      );
+    }
     if (item._ptacMatch) {
       const ptac = item._ptacMatch;
       const shopCanon =
@@ -4804,7 +5693,87 @@ export class LvPriceProApp {
         )
       : null;
 
-    return [h('div', { className: 'lvpp-price-main' }, fmtPrice(eff)), sub, unitNode];
+    const omnibusNode = this.createOmnibusNode(item);
+    return [h('div', { className: 'lvpp-price-main' }, fmtPrice(eff)), sub, unitNode, omnibusNode];
+  }
+
+  createOmnibusNode(item) {
+    if (!item || item.isVatZero) return null;
+    const basePrice = item.price;
+    if (basePrice == null || !Number.isFinite(basePrice) || basePrice <= 0) return null;
+    const histSku = getHistorySkuKeyForItem(item);
+    if (!histSku) return null;
+    const series = getOmnibusSeries(histSku, basePrice);
+    if (!series) return null;
+    const badge = createOmnibusBadgeNode(series, basePrice);
+    const spark = createSparklineNode(series, { width: 82, height: 20 });
+    if (!badge && !spark) return null;
+    return h('div', { className: 'lvpp-omnibus-wrap' }, badge, spark);
+  }
+
+  createExternalLinksNode(item, { showParityLabel = false } = {}) {
+    const effPrice = item._effPrice ?? item.price;
+    const parity = computeAmazonDeParity(effPrice, item);
+    const amzTitle = parity ? parity.tooltip : 'Сравнить на Amazon.de';
+    let amzText = 'amz.de';
+    if (parity) {
+      if (showParityLabel) {
+        amzText = parity.qwertzWarning
+          ? `amz.de < ${parity.deBreakEvenLabel} ⚠`
+          : `amz.de < ${parity.deBreakEvenLabel}`;
+      } else if (parity.qwertzWarning) {
+        amzText = 'amz.de ⚠';
+      }
+    }
+
+    return h(
+      'span',
+      { className: 'lvpp-ext-links' },
+      h(
+        'a',
+        {
+          className: `lvpp-ext-link ${parity?.qwertzWarning ? 'is-qwertz' : ''}`,
+          href: buildAmazonUrl(item),
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          title: amzTitle,
+        },
+        amzText
+      ),
+      h(
+        'a',
+        {
+          className: 'lvpp-ext-link',
+          href: buildIdealoUrl(item),
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          title: 'Сравнить на Idealo.de',
+        },
+        'idealo'
+      ),
+      h(
+        'a',
+        {
+          className: 'lvpp-ext-link',
+          href: buildGeizhalsUrl(item),
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          title: 'Сравнить на Geizhals.eu (EU электроника)',
+        },
+        'geizhals'
+      ),
+      h(
+        'a',
+        {
+          className: 'lvpp-ext-link',
+          href: buildHagglezonUrl(item),
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          title: 'Сравнить все EU Amazon через Hagglezon',
+        },
+        'hagglezon'
+      )
+    );
   }
 
   createSpecPillsNode(item) {
@@ -4885,6 +5854,7 @@ export class LvPriceProApp {
     const isChild = isExtra || isModelChild;
     const itemIdx = isChild ? -1 : (opts.itemIdx ?? -1);
     const isPinned = pinnedSet.has(item.id);
+    const inCart = Boolean(this.findCartSlotForItem(item));
     const shopKey =
       item.canonicalShop || canonicalShop(item.shop || '', item.shopUrl || '') || (item.shop || '').toLowerCase();
     const isKbdFocus = !isChild && itemIdx >= 0 && itemIdx === this.kbdFocusIdx;
@@ -4905,8 +5875,7 @@ export class LvPriceProApp {
           'div',
           { className: 'lvpp-item-sub' },
           this.createItemBadgesAndSkus(item),
-          h('a', { className: 'lvpp-ext-link', href: buildAmazonUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Amazon.de' }, 'amz.de'),
-          h('a', { className: 'lvpp-ext-link', href: buildIdealoUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Idealo.de' }, 'idealo')
+          this.createExternalLinksNode(item, { showParityLabel: false })
         ),
         this.createCardTogglesNode(item, opts)
       ),
@@ -4944,6 +5913,17 @@ export class LvPriceProApp {
           'button',
           {
             type: 'button',
+            className: `lvpp-act-btn lvpp-cart-btn ${inCart ? 'is-in-cart' : ''}`,
+            dataset: { cartId: item.id },
+            title: inCart ? 'Убрать из корзины ISOP' : 'В корзину ISOP (оптимизация доставки)',
+            'aria-pressed': String(inCart),
+          },
+          '🛒'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
             className: `lvpp-act-btn ${isPinned ? 'is-pinned' : ''}`,
             dataset: { pinId: item.id },
             title: isPinned ? 'Убрать из сравнения' : 'Отложить / сравнить',
@@ -4965,6 +5945,7 @@ export class LvPriceProApp {
     const isChild = isExtra || isModelChild;
     const itemIdx = isChild ? -1 : (opts.itemIdx ?? -1);
     const isPinned = pinnedSet.has(item.id);
+    const inCart = Boolean(this.findCartSlotForItem(item));
     const shopKey =
       item.canonicalShop || canonicalShop(item.shop || '', item.shopUrl || '') || (item.shop || '').toLowerCase();
     const isKbdFocus = !isChild && itemIdx >= 0 && itemIdx === this.kbdFocusIdx;
@@ -4997,8 +5978,7 @@ export class LvPriceProApp {
           'div',
           { className: 'lvpp-item-sub', style: { marginTop: '5px' } },
           this.createItemBadgesAndSkus(item),
-          h('a', { className: 'lvpp-ext-link', href: buildAmazonUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Amazon.de' }, 'amz.de'),
-          h('a', { className: 'lvpp-ext-link', href: buildIdealoUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Idealo.de' }, 'idealo')
+          this.createExternalLinksNode(item, { showParityLabel: true })
         ),
         this.createCardTogglesNode(item, opts)
       ),
@@ -5010,6 +5990,17 @@ export class LvPriceProApp {
           'div',
           { style: { display: 'flex', gap: '4px' } },
           h('button', { type: 'button', className: 'lvpp-act-btn is-ban', dataset: { banShop: shopKey }, title: `В ЧС: ${item.shop}` }, icon('ban')),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: `lvpp-act-btn lvpp-cart-btn ${inCart ? 'is-in-cart' : ''}`,
+              dataset: { cartId: item.id },
+              title: inCart ? 'Убрать из корзины ISOP' : 'В корзину ISOP',
+              'aria-pressed': String(inCart),
+            },
+            '🛒'
+          ),
           h(
             'button',
             { type: 'button', className: `lvpp-act-btn ${isPinned ? 'is-pinned' : ''}`, dataset: { pinId: item.id }, title: 'Отложить' },
@@ -5027,6 +6018,7 @@ export class LvPriceProApp {
     const isChild = isExtra || isModelChild;
     const itemIdx = isChild ? -1 : (opts.itemIdx ?? -1);
     const isPinned = pinnedSet.has(item.id);
+    const inCart = Boolean(this.findCartSlotForItem(item));
     const shopKey =
       item.canonicalShop || canonicalShop(item.shop || '', item.shopUrl || '') || (item.shop || '').toLowerCase();
     const isKbdFocus = !isChild && itemIdx >= 0 && itemIdx === this.kbdFocusIdx;
@@ -5044,8 +6036,7 @@ export class LvPriceProApp {
         'div',
         { className: 'lvpp-item-sub' },
         this.createItemBadgesAndSkus(item),
-        h('a', { className: 'lvpp-ext-link', href: buildAmazonUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Amazon.de' }, 'amz.de'),
-        h('a', { className: 'lvpp-ext-link', href: buildIdealoUrl(item), target: '_blank', rel: 'noopener noreferrer', title: 'Сравнить на Idealo.de' }, 'idealo')
+        this.createExternalLinksNode(item, { showParityLabel: false })
       ),
       h(
         'div',
@@ -5063,6 +6054,17 @@ export class LvPriceProApp {
           'div',
           { style: { display: 'flex', gap: '2px' } },
           h('button', { type: 'button', className: 'lvpp-act-btn is-ban', dataset: { banShop: shopKey }, title: `В ЧС: ${item.shop}` }, icon('ban')),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: `lvpp-act-btn lvpp-cart-btn ${inCart ? 'is-in-cart' : ''}`,
+              dataset: { cartId: item.id },
+              title: inCart ? 'Убрать из корзины ISOP' : 'В корзину ISOP',
+              'aria-pressed': String(inCart),
+            },
+            '🛒'
+          ),
           h(
             'button',
             { type: 'button', className: `lvpp-act-btn ${isPinned ? 'is-pinned' : ''}`, dataset: { pinId: item.id }, title: 'Отложить' },
@@ -5189,6 +6191,8 @@ export class LvPriceProApp {
         freeShippingThreshold: found.freeShippingThreshold ?? null,
         pickupAvailable: Boolean(found.pickupAvailable),
         pickupFee: found.pickupFee ?? null,
+        isUsed: Boolean(found.isUsed),
+        isVatZero: Boolean(found.isVatZero),
         url: found.url,
         image: found.image,
         savedAt: Date.now(),
@@ -5213,6 +6217,265 @@ export class LvPriceProApp {
     if (nowPinned) this.showToast('Добавлено в «Отложенные / Сравнение»');
   }
 
+  findCartSlotForItem(item) {
+    if (!item || !Array.isArray(this.cart?.slots) || this.cart.slots.length === 0) return null;
+    const histKey = getHistorySkuKeyForItem(item);
+    const idSlug = String(item.id || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 64);
+    const itemSlotId = idSlug ? `slot_${idSlug}` : '';
+    return (
+      this.cart.slots.find(
+        (s) =>
+          (histKey && s.historySkuKey && s.historySkuKey === histKey) ||
+          (itemSlotId && s.id === itemSlotId) ||
+          (Array.isArray(s.offers) && s.offers.some((o) => o.id === item.id))
+      ) || null
+    );
+  }
+
+  findLiveItemById(itemId) {
+    if (!itemId) return null;
+    for (const it of this.lastPipeline?.items || []) {
+      if (it.id === itemId) return it;
+      if (Array.isArray(it._modelOffers)) {
+        const m = it._modelOffers.find((c) => c.id === itemId);
+        if (m) return m;
+      }
+      if (Array.isArray(it._shopExtras)) {
+        const ex = it._shopExtras.find((c) => c.id === itemId);
+        if (ex) return ex;
+      }
+    }
+    return this.rawItems.find((it) => it.id === itemId) || null;
+  }
+
+  syncCartButtonsInDom() {
+    if (!this.shadow) return;
+    this.shadow.querySelectorAll('[data-cart-id]').forEach((btn) => {
+      const id = btn.getAttribute('data-cart-id');
+      const live = this.findLiveItemById(id);
+      const inCart = Boolean(live && this.findCartSlotForItem(live));
+      btn.classList.toggle('is-in-cart', inCart);
+      btn.setAttribute('aria-pressed', String(inCart));
+      btn.title = inCart ? 'Убрать из корзины ISOP' : 'В корзину ISOP (оптимизация доставки)';
+    });
+  }
+
+  async toggleCartItem(itemId, _buttonEl = null) {
+    const found = this.findLiveItemById(itemId);
+    if (!found) return;
+
+    const existing = this.findCartSlotForItem(found);
+    if (existing) {
+      this.cart = removeCartSlot(this.cart, existing.id);
+      await saveCart(this.cart);
+      this.updateBadges();
+      this.syncCartButtonsInDom();
+      this.showToast('Удалено из корзины ISOP');
+      return;
+    }
+
+    const slot = buildCartSlotFromItem(found, this.getMergedRawItems());
+    if (!slot) {
+      this.showToast('Невозможно добавить товар без цены в корзину');
+      return;
+    }
+
+    const willReplaceExisting = this.cart.slots.some(
+      (s) => s.id === slot.id || (slot.historySkuKey && s.historySkuKey === slot.historySkuKey)
+    );
+    if (!willReplaceExisting && this.cart.slots.length >= MAX_CART_SLOTS) {
+      this.showToast(`В корзине максимум ${MAX_CART_SLOTS} товаров — удалите лишний`, {
+        label: 'Открыть корзину',
+        onClick: () => this.openCompareModal('cart'),
+      });
+      return;
+    }
+
+    this.cart = upsertCartSlot(this.cart, slot);
+    await saveCart(this.cart);
+    this.updateBadges();
+    this.syncCartButtonsInDom();
+    this.showToast(`Добавлено в корзину ISOP (${slot.offers.length} предл.)`, {
+      label: 'Открыть корзину',
+      onClick: () => this.openCompareModal('cart'),
+    });
+  }
+
+  startCartCooldownTicker() {
+    clearInterval(this.cartRefreshTimer);
+    this.cartRefreshTimer = setInterval(() => {
+      const remaining = Math.ceil((this.cartRefreshCooldownUntil - Date.now()) / 1000);
+      if (remaining <= 0) {
+        clearInterval(this.cartRefreshTimer);
+        this.cartRefreshTimer = null;
+      }
+      const compareOpen = this.shadow?.getElementById('lvpp-compare-backdrop')?.classList.contains('is-open');
+      if (compareOpen && this.activeCompareTab === 'cart') {
+        const btn = this.shadow.getElementById('lvpp-cart-refresh-btn');
+        if (btn && !this.cartRefreshBusy) {
+          btn.disabled = remaining > 0;
+          btn.textContent = remaining > 0 ? `Обновить цены (${remaining}с)` : 'Обновить цены';
+        }
+      }
+    }, 1000);
+  }
+
+  async refreshCartPrices() {
+    if (this.cartRefreshBusy) return;
+    if (Date.now() < this.cartRefreshCooldownUntil) return;
+    const slots = [...(this.cart?.slots || [])];
+    if (slots.length === 0) return;
+
+    this.cartRefreshBusy = true;
+    this.cartRefreshStatus = 'Проверка актуальности корзины…';
+    this.renderCompareModalContent();
+
+    const freshThresholdMs = 3 * 60 * 1000;
+    let updatedCount = 0;
+    let skippedFresh = 0;
+    let attemptedFetches = 0;
+    let haltedMessage = '';
+
+    const accOpts = {
+      accessoryStopwords: this.settings.accessoryStopwords,
+      accessoryBrands: this.settings.accessoryBrands,
+      accessoryPrepositions: this.settings.accessoryPrepositions,
+      accessoryCategories: this.settings.accessoryCategories,
+      accessoryCheckPrepositions: this.settings.accessoryCheckPrepositions,
+      accessoryCheckCategory: this.settings.accessoryCheckCategory,
+    };
+
+    this.cartLoader?.abort();
+    const loader = new PageLoader(this.adapter, this.urlObj);
+    this.cartLoader = loader;
+
+    try {
+      for (let i = 0; i < slots.length; i++) {
+        if (!this.overlayActive || this.cartLoader !== loader) break;
+        const slot = slots[i];
+        if (slot.updatedAt && Date.now() - slot.updatedAt < freshThresholdMs) {
+          skippedFresh++;
+          continue;
+        }
+
+        const q = (slot.query || slot.label || '').trim();
+        if (!q) continue;
+        const minFloor =
+          slot.anchorPrice != null && Number.isFinite(slot.anchorPrice) && slot.anchorPrice >= 2
+            ? Math.floor(slot.anchorPrice * 0.55)
+            : null;
+        const slotUrl = this.adapter.buildVariantSearchUrl(q, this.urlObj.origin, minFloor);
+
+        this.cartRefreshStatus = `Обновление ${i + 1}/${slots.length}: ${slot.label.slice(0, 40)}…`;
+        this.renderCompareModalContent();
+
+        attemptedFetches++;
+        const step = await loader.fetchSingleUrl(slotUrl, null, null, {
+          isUserInitiated: true,
+          forceRefresh: true,
+          ttlMs: freshThresholdMs,
+        });
+
+        if (step.aborted || !this.overlayActive || this.cartLoader !== loader) {
+          haltedMessage = 'Обновление прервано';
+          break;
+        }
+
+        if (step.stoppedByError) {
+          const err = loader.lastError;
+          if (err?.isChallenge || err?.isRateLimit || err?.status === 403 || err?.status === 429) {
+            haltedMessage = `⚠ Остановлено (${err.message || `HTTP ${err.status}`}) — обновлённые позиции сохранены`;
+            break;
+          }
+          continue;
+        }
+
+        const rawFetched = (step.parsed?.items || []).filter(
+          (it) => it && !it.isSponsored && Number.isFinite(it.price) && it.price > 0
+        );
+        if (rawFetched.length > 0) {
+          this.recordOmnibusObservation(rawFetched, q);
+        }
+
+        const slotWantsUsed =
+          Array.isArray(slot.offers) && slot.offers.length > 0 && slot.offers.every((o) => o.isUsed);
+        const fetchedItems = rawFetched.filter(
+          (it) => Boolean(it.isUsed) === slotWantsUsed && !isLikelyAccessory(it, q, accOpts)
+        );
+
+        if (fetchedItems.length > 0) {
+          let anchor = null;
+          let poolForRebuild = fetchedItems;
+
+          if (slot.historySkuKey) {
+            const skuMatches = fetchedItems.filter(
+              (it) => getHistorySkuKeyForItem(it) === slot.historySkuKey
+            );
+            if (skuMatches.length === 0) {
+              continue;
+            }
+            skuMatches.sort((a, b) => a.price - b.price);
+            anchor = skuMatches[0];
+            poolForRebuild = skuMatches;
+          } else {
+            const refItem = {
+              title: slot.label,
+              price: slot.anchorPrice,
+              isUsed: slotWantsUsed,
+              skus: [],
+            };
+            const matched = fetchedItems.filter(
+              (cand) =>
+                computeNormalizedWordOverlap(slot.label, cand.title) >= 0.45 &&
+                !checkVariantVeto(refItem, cand).veto
+            );
+            if (matched.length === 0) {
+              continue;
+            }
+            matched.sort((a, b) => a.price - b.price);
+            anchor = matched[0];
+            poolForRebuild = matched;
+          }
+
+          if (anchor && this.cart.slots.some((s) => s.id === slot.id)) {
+            const rebuilt = buildCartSlotFromItem(anchor, poolForRebuild);
+            if (rebuilt?.offers?.length > 0) {
+              this.cart = updateCartSlotOffers(this.cart, slot.id, rebuilt.offers, Date.now());
+              await saveCart(this.cart);
+              updatedCount++;
+              this.updateBadges();
+              this.renderCompareModalContent();
+            }
+          }
+        }
+      }
+    } finally {
+      if (this.cartLoader === loader) {
+        this.cartLoader = null;
+      }
+      this.cartRefreshBusy = false;
+      if (attemptedFetches > 0 || updatedCount > 0 || haltedMessage) {
+        this.cartRefreshCooldownUntil = Date.now() + 60000;
+        this.startCartCooldownTicker();
+      }
+      if (haltedMessage) {
+        this.cartRefreshStatus = haltedMessage;
+      } else if (skippedFresh === slots.length) {
+        this.cartRefreshStatus = 'Свежие позиции (< 3 мин) пропущены — цены уже актуальны.';
+        this.showToast('Все товары в корзине обновлялись менее 3 мин назад');
+      } else {
+        const parts = [`Обновлено: ${updatedCount}`];
+        if (skippedFresh > 0) parts.push(`свежие (< 3 мин) пропущены: ${skippedFresh}`);
+        this.cartRefreshStatus = parts.join(' · ');
+      }
+      this.renderCompareModalContent();
+    }
+  }
+
   getCurrentFullSearchQuery() {
     const baseClean = (this.baseQuery || '').trim();
     const localClean = (this.localQuery || '').trim();
@@ -5223,8 +6486,18 @@ export class LvPriceProApp {
   }
 
   updateBadges() {
+    const pinCount = String(this.settings.pinnedItems.length);
+    const cartCount = String(this.cart?.slots?.length || 0);
     const cmp = this.shadow.getElementById('lvpp-compare-cnt');
-    if (cmp) cmp.textContent = String(this.settings.pinnedItems.length);
+    if (cmp) cmp.textContent = pinCount;
+    const pinBadge = this.shadow.getElementById('lvpp-pin-badge');
+    if (pinBadge) pinBadge.textContent = pinCount;
+    const cartBadge = this.shadow.getElementById('lvpp-cart-badge');
+    if (cartBadge) cartBadge.textContent = cartCount;
+    const tabDiffCnt = this.shadow.getElementById('lvpp-tab-diff-cnt');
+    if (tabDiffCnt) tabDiffCnt.textContent = pinCount;
+    const tabCartCnt = this.shadow.getElementById('lvpp-tab-cart-cnt');
+    if (tabCartCnt) tabCartCnt.textContent = cartCount;
     const bl = this.shadow.getElementById('lvpp-bl-cnt');
     if (bl) bl.textContent = String(this.settings.blacklistedShops.length);
     const homeBl = this.shadow.getElementById('lvpp-home-bl-cnt');
@@ -5240,12 +6513,42 @@ export class LvPriceProApp {
     }
   }
 
-  openCompareModal() {
+  openCompareModal(tab = null) {
     const backdrop = this.shadow.getElementById('lvpp-compare-backdrop');
-    const body = this.shadow.getElementById('lvpp-compare-body');
-    const clearBtn = this.shadow.getElementById('lvpp-clear-pinned');
-    if (!backdrop || !body) return;
+    if (!backdrop) return;
+    if (tab === 'diff' || tab === 'cart') {
+      this.activeCompareTab = tab;
+    }
+    this.renderCompareModalContent();
+    backdrop.classList.add('is-open');
+  }
 
+  renderCompareModalContent() {
+    const body = this.shadow?.getElementById('lvpp-compare-body');
+    const clearBtn = this.shadow?.getElementById('lvpp-clear-pinned');
+    const tabDiff = this.shadow?.getElementById('lvpp-tab-diff');
+    const tabCart = this.shadow?.getElementById('lvpp-tab-cart');
+    if (!body) return;
+
+    this.updateBadges();
+    tabDiff?.classList.toggle('is-active', this.activeCompareTab === 'diff');
+    tabCart?.classList.toggle('is-active', this.activeCompareTab === 'cart');
+    tabDiff?.setAttribute('aria-selected', String(this.activeCompareTab === 'diff'));
+    tabCart?.setAttribute('aria-selected', String(this.activeCompareTab === 'cart'));
+
+    if (clearBtn) {
+      clearBtn.style.display = this.activeCompareTab === 'diff' ? '' : 'none';
+      clearBtn.disabled = this.settings.pinnedItems.length === 0;
+    }
+
+    if (this.activeCompareTab === 'cart') {
+      this.renderCompareCartTab(body);
+    } else {
+      this.renderCompareDiffTab(body);
+    }
+  }
+
+  renderCompareDiffTab(body) {
     const useDelivery = Boolean(this.settings.includeDeliveryInPrice);
     const deliveryMode = this.getEffectiveDeliveryMode();
     const effPriceOf = (p) => {
@@ -5253,170 +6556,996 @@ export class LvPriceProApp {
       return val != null && Number.isFinite(val) ? val : Infinity;
     };
 
-    const pinned = [...this.settings.pinnedItems].sort((a, b) => {
-      const pa = effPriceOf(a);
-      const pb = effPriceOf(b);
-      if (useDelivery && Math.abs(pa - pb) <= 0.01) {
-        const ua = isDeliveryCostUnknown(a, true, deliveryMode) ? 1 : 0;
-        const ub = isDeliveryCostUnknown(b, true, deliveryMode) ? 1 : 0;
-        if (ua !== ub) return ua - ub;
-      }
-      return pa - pb;
-    });
-    if (clearBtn) clearBtn.disabled = pinned.length === 0;
+    const liveById = new Map();
+    for (const it of this.rawItems || []) {
+      if (it && it.id) liveById.set(it.id, it);
+    }
+
+    const pinned = [...this.settings.pinnedItems]
+      .map((p) => {
+        const live = liveById.get(p.id);
+        return live ? { ...live, ...p, rating: live.rating ?? null, reviews: live.reviews || '', isUsed: Boolean(live.isUsed), isVatZero: Boolean(live.isVatZero), _isMarketplace: Boolean(live._isMarketplace), _ptacMatch: live._ptacMatch || null, nativeUnitPrice: live.nativeUnitPrice || null, skus: live.skus || p.skus } : p;
+      })
+      .sort((a, b) => {
+        const pa = effPriceOf(a);
+        const pb = effPriceOf(b);
+        if (useDelivery && Math.abs(pa - pb) <= 0.01) {
+          const ua = isDeliveryCostUnknown(a, true, deliveryMode) ? 1 : 0;
+          const ub = isDeliveryCostUnknown(b, true, deliveryMode) ? 1 : 0;
+          if (ua !== ub) return ua - ub;
+        }
+        return pa - pb;
+      });
 
     if (pinned.length === 0) {
       mountChildren(
         body,
-        h('div', { className: 'lvpp-muted' }, 'Пока пусто. Нажимайте звёздочку ★ рядом с товарами, чтобы собрать шортлист для сравнения.')
+        h(
+          'div',
+          { className: 'lvpp-empty' },
+          h('div', { style: { fontWeight: '700', color: 'var(--text)' } }, 'В сравнении пока пусто'),
+          h(
+            'div',
+            { className: 'lvpp-small' },
+            'Нажимайте звёздочку ★ на карточках товаров, чтобы сравнить цены, характеристики, доставку, Amazon.de (с LV PVN 21%) и историю цен 30д.'
+          )
+        )
       );
-    } else {
+      return;
+    }
+
+    const addSinglePinnedToCart = async (p) => {
+      const sourceItem = liveById.get(p.id) || p;
+      const slot = buildCartSlotFromItem(sourceItem, this.getMergedRawItems());
+      if (!slot) {
+        this.showToast('Не удалось добавить товар без цены в корзину');
+        return;
+      }
+      const exists = this.cart.slots.some(
+        (s) => s.id === slot.id || (slot.historySkuKey && s.historySkuKey === slot.historySkuKey)
+      );
+      if (!exists && this.cart.slots.length >= MAX_CART_SLOTS) {
+        this.showToast(`В корзине максимум ${MAX_CART_SLOTS} товаров — удалите лишний`);
+        return;
+      }
+      this.cart = upsertCartSlot(this.cart, slot);
+      await saveCart(this.cart);
+      this.updateBadges();
+      this.syncCartButtonsInDom();
+      this.showToast(`Добавлено в корзину ISOP (${slot.offers.length} предл.)`, {
+        label: 'К корзине',
+        onClick: () => {
+          this.activeCompareTab = 'cart';
+          this.renderCompareModalContent();
+        },
+      });
+    };
+
+    const removePinned = async (id) => {
+      this.settings.pinnedItems = this.settings.pinnedItems.filter((x) => x.id !== id);
+      this.diffSelectedIds = this.diffSelectedIds.filter((x) => x !== id);
+      await this.persistSettings();
+      this.updateBadges();
+      this.renderCompareModalContent();
+      if (this.pageType === 'results') this.renderResultsList();
+    };
+
+    const buildPriceBreakdownText = (p) => {
+      const usingPickup = deliveryMode === 'pickup' && Boolean(p.pickupAvailable);
+      const delivUnknown = isDeliveryCostUnknown(p, useDelivery, deliveryMode);
+      const qualifiesFreeThresh =
+        !usingPickup &&
+        p.freeShippingThreshold != null &&
+        Number.isFinite(p.freeShippingThreshold) &&
+        p.price != null &&
+        p.price >= p.freeShippingThreshold;
+      const rawShip = usingPickup ? p.pickupFee : qualifiesFreeThresh ? 0 : p.deliveryCost;
+      const deliv = rawShip != null && Number.isFinite(rawShip) && rawShip > 0 ? rawShip : 0;
+      const fee = p.serviceFee != null && Number.isFinite(p.serviceFee) && p.serviceFee > 0 ? p.serviceFee : 0;
+
+      if (delivUnknown && p.price != null) {
+        return fee > 0 ? `${fmtPrice(p.price)} + ?\u00a0€ + ${fmtPrice(fee)}` : `${fmtPrice(p.price)} + ?\u00a0€`;
+      }
+      if (qualifiesFreeThresh) {
+        const freeText = `дост. 0\u00a0€ (от ${fmtPrice(p.freeShippingThreshold)})`;
+        return fee > 0 ? `${fmtPrice(p.price)} + ${fmtPrice(fee)} · ${freeText}` : freeText;
+      }
+      if (useDelivery && (deliv > 0 || fee > 0) && p.price != null) {
+        const parts = [fmtPrice(p.price)];
+        if (deliv > 0) parts.push(fmtPrice(deliv));
+        if (fee > 0) parts.push(fmtPrice(fee));
+        return parts.join(' + ');
+      }
+      if (rawShip === 0) return usingPickup ? 'самовывоз 0\u00a0€' : 'дост. 0\u00a0€';
+      const chunks = [];
+      if (p.deliveryCost != null) chunks.push(`дост. ${p.deliveryCost === 0 ? '0\u00a0€' : fmtPrice(p.deliveryCost)}`);
+      if (fee > 0) chunks.push(`Apkalp. +${fmtPrice(fee)}`);
+      return chunks.join(' · ');
+    };
+
+    // Single pinned item -> clean card + Add to ISOP cart
+    if (pinned.length === 1) {
+      const p = pinned[0];
+      const thumbWrap = h(
+        'div',
+        { className: 'lvpp-thumb', style: { width: '52px', height: '52px' } },
+        p.image
+          ? h('img', {
+              src: p.image,
+              alt: '',
+              referrerPolicy: 'no-referrer',
+              onError: () => mountChildren(thumbWrap, h('span', { className: 'lvpp-thumb-empty' }, '—')),
+            })
+          : h('span', { className: 'lvpp-thumb-empty' }, '—')
+      );
+      const effVal = effPriceOf(p);
+      const mainPriceStr = Number.isFinite(effVal) ? fmtPrice(effVal) : fmtPrice(p.price);
+      const subTxt = buildPriceBreakdownText(p);
+
       mountChildren(
         body,
-        pinned.map((p) => {
-          const thumbWrap = h(
+        h(
+          'div',
+          { className: 'lvpp-compare-row' },
+          thumbWrap,
+          h(
             'div',
-            { className: 'lvpp-thumb', style: { width: '48px', height: '48px' } },
-            p.image
-              ? h('img', {
-                  src: p.image,
-                  alt: '',
-                  referrerPolicy: 'no-referrer',
-                  onError: () => {
-                    mountChildren(thumbWrap, h('span', { className: 'lvpp-thumb-empty' }, '—'));
-                  },
-                })
-              : h('span', { className: 'lvpp-thumb-empty' }, '—')
-          );
-
-          const effVal = effPriceOf(p);
-          const usingPickup = deliveryMode === 'pickup' && Boolean(p.pickupAvailable);
-          const delivUnknown = isDeliveryCostUnknown(p, useDelivery, deliveryMode);
-          const qualifiesFreeThresh =
-            !usingPickup &&
-            p.freeShippingThreshold != null &&
-            Number.isFinite(p.freeShippingThreshold) &&
-            p.price != null &&
-            p.price >= p.freeShippingThreshold;
-          const rawShip = usingPickup
-            ? p.pickupFee
-            : qualifiesFreeThresh
-              ? 0
-              : p.deliveryCost;
-          const deliv = rawShip != null && Number.isFinite(rawShip) && rawShip > 0 ? rawShip : 0;
-          const fee = p.serviceFee != null && Number.isFinite(p.serviceFee) && p.serviceFee > 0 ? p.serviceFee : 0;
-          const mainPriceStr = Number.isFinite(effVal) ? fmtPrice(effVal) : fmtPrice(p.price);
-          let subPriceNode = null;
-          if (delivUnknown && p.price != null) {
-            const unknownTxt = fee > 0
-              ? `${fmtPrice(p.price)} + ?\u00a0€ + ${fmtPrice(fee)}`
-              : `${fmtPrice(p.price)} + ?\u00a0€`;
-            subPriceNode = h(
-              'div',
-              {
-                className: 'lvpp-price-sub is-unknown-deliv',
-                title: usingPickup
-                  ? 'Стоимость самовывоза не указана магазином'
-                  : 'Стоимость доставки не указана магазином',
-              },
-              unknownTxt
-            );
-          } else if (useDelivery && qualifiesFreeThresh && p.price != null) {
-            const freeText = `дост. 0\u00a0€ (от ${fmtPrice(p.freeShippingThreshold)})`;
-            const fullText = fee > 0 ? `${fmtPrice(p.price)} + ${fmtPrice(fee)} · ${freeText}` : freeText;
-            subPriceNode = h(
-              'div',
-              { className: 'lvpp-price-sub', title: 'Бесплатная доставка при сумме выше порога' },
-              fullText
-            );
-          } else if (useDelivery && (deliv > 0 || fee > 0) && p.price != null) {
-            const parts = [fmtPrice(p.price)];
-            const tipParts = ['Товар'];
-            if (deliv > 0) {
-              parts.push(fmtPrice(deliv));
-              tipParts.push(usingPickup ? 'самовывоз' : 'доставка');
-            }
-            if (fee > 0) {
-              parts.push(fmtPrice(fee));
-              tipParts.push('комиссия (Apkalpošanas maksa)');
-            }
-            subPriceNode = h('div', { className: 'lvpp-price-sub', title: tipParts.join(' + ') }, parts.join(' + '));
-          } else if (useDelivery && rawShip === 0) {
-            subPriceNode = h(
-              'div',
-              { className: 'lvpp-price-sub' },
-              usingPickup ? 'самовывоз 0\u00a0€' : 'дост. 0\u00a0€'
-            );
-          } else if (qualifiesFreeThresh || p.deliveryCost != null || fee > 0) {
-            const chunks = [];
-            if (qualifiesFreeThresh) {
-              chunks.push(`дост. 0\u00a0€ (от ${fmtPrice(p.freeShippingThreshold)})`);
-            } else if (p.deliveryCost != null) {
-              chunks.push(`дост. ${p.deliveryCost === 0 ? '0\u00a0€' : fmtPrice(p.deliveryCost)}`);
-            }
-            if (fee > 0) {
-              chunks.push(`Apkalp. +${fmtPrice(fee)}`);
-            }
-            subPriceNode = h('div', { className: 'lvpp-price-sub' }, chunks.join(' · '));
-          }
-
-          return h(
+            { className: 'lvpp-compare-info' },
+            h('a', { className: 'lvpp-item-title', href: p.url, target: '_blank', rel: 'nofollow noopener noreferrer' }, p.title),
+            h('div', { className: 'lvpp-small lvpp-muted' }, `${p.shop} · ${p.source === 'kurpirkt' ? 'KurPirkt' : 'Salidzini'}`)
+          ),
+          h(
             'div',
-            { className: 'lvpp-compare-row' },
-            thumbWrap,
+            { className: 'lvpp-compare-right' },
             h(
               'div',
-              { className: 'lvpp-compare-info' },
-              h('a', { className: 'lvpp-item-title', href: p.url, target: '_blank', rel: 'nofollow noopener noreferrer' }, p.title),
-              h('div', { className: 'lvpp-small lvpp-muted' }, `${p.shop} · ${p.source === 'kurpirkt' ? 'KurPirkt' : 'Salidzini'}`)
+              { style: { textAlign: 'right' } },
+              h('div', { className: 'lvpp-price-main' }, mainPriceStr),
+              subTxt ? h('div', { className: 'lvpp-price-sub' }, subTxt) : null
             ),
             h(
               'div',
-              { className: 'lvpp-compare-right' },
+              { style: { display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' } },
               h(
-                'div',
-                { style: { textAlign: 'right' } },
-                h('div', { className: 'lvpp-price-main' }, mainPriceStr),
-                subPriceNode
+                'button',
+                {
+                  type: 'button',
+                  className: 'lvpp-btn lvpp-btn-sm',
+                  onClick: () => addSinglePinnedToCart(p),
+                },
+                '+ В ISOP-корзину'
               ),
+              p.url
+                ? h(
+                    'a',
+                    {
+                      className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
+                      href: p.url,
+                      target: '_blank',
+                      rel: 'nofollow noopener noreferrer',
+                    },
+                    'Перейти ↗'
+                  )
+                : null,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'lvpp-btn lvpp-btn-sm lvpp-btn-danger',
+                  title: 'Удалить из отложенных',
+                  onClick: () => removePinned(p.id),
+                },
+                '✕'
+              )
+            )
+          )
+        ),
+        h(
+          'div',
+          { className: 'lvpp-small lvpp-muted' },
+          'Добавьте ещё хотя бы 1 товар звёздочкой ★, чтобы открыть сравнительную Diff-матрицу.'
+        )
+      );
+      return;
+    }
+
+    // 2+ pinned items -> pick 2..4 items for Diff Matrix
+    const pinnedIdOrder = new Set(pinned.map((p) => p.id));
+    this.diffSelectedIds = this.diffSelectedIds.filter((id) => pinnedIdOrder.has(id));
+    const targetCols = Math.min(4, pinned.length);
+    if (this.diffSelectedIds.length < targetCols) {
+      const chosen = new Set(this.diffSelectedIds);
+      for (const p of pinned) {
+        if (this.diffSelectedIds.length >= targetCols) break;
+        if (!chosen.has(p.id)) {
+          this.diffSelectedIds.push(p.id);
+          chosen.add(p.id);
+        }
+      }
+    } else if (this.diffSelectedIds.length > 4) {
+      this.diffSelectedIds = this.diffSelectedIds.slice(0, 4);
+    }
+    const selectedSet = new Set(this.diffSelectedIds);
+    const compared = pinned.filter((p) => selectedSet.has(p.id)).slice(0, 4);
+    const remaining = pinned.filter((p) => !selectedSet.has(p.id));
+
+    const enrichedCols = compared.map((p) => {
+      const effVal = effPriceOf(p);
+      const basePrice = p.price != null && Number.isFinite(p.price) && p.price > 0 ? p.price : null;
+      const delivUnknown = isDeliveryCostUnknown(p, useDelivery, deliveryMode);
+      const specs = p._specs || extractSpecs(p);
+      const unitPrice = p._unitPrice || computeUnitPrice({ ...p, _effPrice: Number.isFinite(effVal) ? effVal : p.price }, specs);
+      const parity = Number.isFinite(effVal) ? computeAmazonDeParity(effVal, p) : null;
+      const histSku = getHistorySkuKeyForItem(p);
+      const series = !p.isVatZero && histSku && basePrice != null ? getOmnibusSeries(histSku, basePrice) : null;
+      return { p, effVal, basePrice, delivUnknown, specs, unitPrice, parity, series };
+    });
+
+    const eligibleEffVals = enrichedCols
+      .filter((c) => Number.isFinite(c.effVal) && (!useDelivery || !c.delivUnknown))
+      .map((c) => c.effVal);
+    const minEff = eligibleEffVals.length > 0 ? Math.min(...eligibleEffVals) : Infinity;
+    const unitVals = enrichedCols.map((c) => c.unitPrice).filter(Boolean);
+    const sameUnitKind = unitVals.length >= 2 && unitVals.every((u) => u.unit === unitVals[0].unit);
+    const minUnitVal = sameUnitKind ? Math.min(...unitVals.map((u) => u.value)) : null;
+
+    const rows = [];
+    // 1. Effective price (ALWAYS visible)
+    rows.push({
+      label: 'Итоговая цена',
+      alwaysVisible: true,
+      cells: enrichedCols.map(({ p, effVal, delivUnknown }) => {
+        const isBest =
+          Number.isFinite(minEff) &&
+          Number.isFinite(effVal) &&
+          (!useDelivery || !delivUnknown) &&
+          Math.abs(effVal - minEff) <= 0.01;
+        const sub = buildPriceBreakdownText(p);
+        return {
+          norm: Number.isFinite(effVal) ? effVal.toFixed(2) : '',
+          isBest,
+          node: h(
+            'div',
+            null,
+            h('div', { className: 'lvpp-price-main', style: { fontSize: '15px' } }, Number.isFinite(effVal) ? fmtPrice(effVal) : fmtPrice(p.price)),
+            sub ? h('div', { className: `lvpp-price-sub ${delivUnknown ? 'is-unknown-deliv' : ''}` }, sub) : null
+          ),
+        };
+      }),
+    });
+
+    // 2. Unit price (if at least 1 has unit price)
+    if (unitVals.length > 0) {
+      rows.push({
+        label: 'Цена за ед.',
+        alwaysVisible: false,
+        cells: enrichedCols.map(({ unitPrice }) => {
+          const isBest = Boolean(
+            sameUnitKind && unitPrice && minUnitVal != null && Math.abs(unitPrice.value - minUnitVal) <= 0.01
+          );
+          return {
+            norm: unitPrice ? unitPrice.label.toLowerCase() : '—',
+            isBest,
+            node: unitPrice ? h('span', { style: { fontWeight: isBest ? '700' : '500' } }, unitPrice.label) : h('span', { className: 'lvpp-muted' }, '—'),
+          };
+        }),
+      });
+    }
+
+    // 3. Shop & Rating
+    rows.push({
+      label: 'Магазин и рейтинг',
+      alwaysVisible: false,
+      cells: enrichedCols.map(({ p }) => {
+        const ratingTxt = p.rating != null ? `★ ${p.rating.toFixed(1)}${p.reviews ? ` (${p.reviews})` : ''}` : '';
+        const badges = [];
+        if (p._isMarketplace) badges.push(h('span', { className: 'lvpp-badge lvpp-mkt-badge' }, 'Marketplace'));
+        if (p._ptacMatch) {
+          badges.push(
+            h(
+              'span',
+              { className: `lvpp-badge ${p._ptacMatch.kind === 'blacklist' ? 'lvpp-badge-red' : 'lvpp-badge-amber'}` },
+              `⚠ ${p._ptacMatch.badgeLabel}`
+            )
+          );
+        }
+        return {
+          norm: `${(p.shop || '').toLowerCase()}|${ratingTxt}`,
+          isBest: false,
+          node: h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+            h('span', { style: { fontWeight: '600' } }, p.shop || '—'),
+            ratingTxt ? h('span', { className: 'lvpp-rating' }, ratingTxt) : null,
+            badges.length ? h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } }, badges) : null
+          ),
+        };
+      }),
+    });
+
+    // 4. Delivery / Pickup
+    rows.push({
+      label: 'Доставка / Самовывоз',
+      alwaysVisible: false,
+      cells: enrichedCols.map(({ p }) => {
+        const bits = [];
+        if (p.freeShippingThreshold != null && p.price != null && p.price >= p.freeShippingThreshold) {
+          bits.push(`Дост. 0\u00a0€ (от ${fmtPrice(p.freeShippingThreshold)})`);
+        } else if (p.deliveryCost != null) {
+          bits.push(`Дост. ${p.deliveryCost === 0 ? '0\u00a0€' : fmtPrice(p.deliveryCost)}`);
+        } else {
+          bits.push('Дост. ?\u00a0€');
+        }
+        if (p.pickupAvailable) {
+          bits.push(`Самовывоз ${p.pickupFee != null ? (p.pickupFee === 0 ? '0\u00a0€' : fmtPrice(p.pickupFee)) : 'да'}`);
+        }
+        if (p.serviceFee != null && p.serviceFee > 0) {
+          bits.push(`Apkalp. +${fmtPrice(p.serviceFee)}`);
+        }
+        const text = bits.join(' · ');
+        return {
+          norm: text.toLowerCase(),
+          isBest: false,
+          node: h('span', { className: text.includes('?\u00a0€') ? 'lvpp-price-sub is-unknown-deliv' : '' }, text),
+        };
+      }),
+    });
+
+    // 5. Amazon.de OSS VAT parity
+    rows.push({
+      label: 'Amazon.de (с LV PVN 21%)',
+      alwaysVisible: false,
+      cells: enrichedCols.map(({ p, parity }) => {
+        if (!parity) {
+          return { norm: '—', isBest: false, node: h('span', { className: 'lvpp-muted' }, '—') };
+        }
+        return {
+          norm: `${parity.deBreakEvenEur}|${parity.qwertzWarning ? 'q' : ''}`,
+          isBest: false,
+          node: h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '3px' }, title: parity.tooltip },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' } },
+              h('span', { style: { fontWeight: '600' } }, `< ${parity.deBreakEvenLabel}`),
+              h(
+                'a',
+                { className: 'lvpp-ext-link', href: buildAmazonUrl(p), target: '_blank', rel: 'noopener noreferrer' },
+                'amz.de ↗'
+              )
+            ),
+            h(
+              'span',
+              { className: 'lvpp-small lvpp-muted' },
+              parity.freeShipEligible ? 'Беспл. дост. в ЛВ (≥ 59 €)' : 'До 59 € — учтите доставку'
+            ),
+            parity.qwertzWarning
+              ? h('span', { className: 'lvpp-badge lvpp-badge-amber', style: { alignSelf: 'flex-start' } }, '⚠ DE = QWERTZ')
+              : null
+          ),
+        };
+      }),
+    });
+
+    // 6. Omnibus 30d history (if at least 1 has series)
+    if (enrichedCols.some((c) => c.series)) {
+      rows.push({
+        label: 'История 30д (Omnibus)',
+        alwaysVisible: false,
+        cells: enrichedCols.map(({ p, basePrice, series }) => {
+          if (!series || p.isVatZero) {
+            return { norm: '—', isBest: false, node: h('span', { className: 'lvpp-muted' }, '—') };
+          }
+          const badge = createOmnibusBadgeNode(series, basePrice);
+          const spark = createSparklineNode(series, { width: 82, height: 20 });
+          return {
+            norm: `${series.min30All}|${series.daysCount}`,
+            isBest: Boolean(series.isNewLow30d),
+            node: h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+              h('span', { className: 'lvpp-small' }, `Мин. ${fmtPrice(series.min30All)} (${series.daysCount} дн.)`),
+              badge || spark ? h('div', { className: 'lvpp-omnibus-wrap is-left' }, badge, spark) : null
+            ),
+          };
+        }),
+      });
+    }
+
+    // 7. Condition / PVN
+    rows.push({
+      label: 'Состояние / PVN',
+      alwaysVisible: false,
+      cells: enrichedCols.map(({ p }) => {
+        const cond = p.isUsed ? 'Б/у' : 'Новый';
+        const pvn = p.isVatZero ? ' · PVN 0%' : '';
+        return {
+          norm: `${cond}${pvn}`.toLowerCase(),
+          isBest: false,
+          node: h(
+            'div',
+            { style: { display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' } },
+            h('span', { className: `lvpp-badge ${p.isUsed ? 'lvpp-badge-red' : 'lvpp-badge-green'}` }, cond),
+            p.isVatZero ? h('span', { className: 'lvpp-badge lvpp-badge-amber' }, 'PVN 0%') : null
+          ),
+        };
+      }),
+    });
+
+    // 8. Dynamic Spec rows from union of facets keys
+    const specKeysOrder = [];
+    const specKeySet = new Set();
+    for (const key of Object.keys(DIFF_SPEC_LABELS)) {
+      if (enrichedCols.some((c) => c.specs?.facets?.[key])) {
+        specKeysOrder.push(key);
+        specKeySet.add(key);
+      }
+    }
+    for (const col of enrichedCols) {
+      for (const key of Object.keys(col.specs?.facets || {})) {
+        if (!specKeySet.has(key) && col.specs.facets[key]) {
+          specKeysOrder.push(key);
+          specKeySet.add(key);
+        }
+      }
+    }
+    for (const key of specKeysOrder) {
+      rows.push({
+        label: DIFF_SPEC_LABELS[key] || FACET_LABEL_FALLBACK[key] || key,
+        alwaysVisible: false,
+        cells: enrichedCols.map(({ specs }) => {
+          const val = specs?.facets?.[key] || '';
+          return {
+            norm: String(val || '—').trim().toLowerCase(),
+            isBest: false,
+            node: val ? h('span', null, val) : h('span', { className: 'lvpp-muted' }, '—'),
+          };
+        }),
+      });
+    }
+
+    let hiddenRowsCount = 0;
+    const visibleRows = [];
+    for (const row of rows) {
+      const firstNorm = row.cells[0]?.norm ?? '';
+      const allSame = row.cells.every((c) => c.norm === firstNorm);
+      if (this.diffOnlyMode && !row.alwaysVisible && allSame) {
+        hiddenRowsCount++;
+        continue;
+      }
+      visibleRows.push(row);
+    }
+
+    const controlsBar = h(
+      'div',
+      { className: 'lvpp-diff-controls' },
+      h(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+        h(
+          'label',
+          { className: 'lvpp-diff-toggle' },
+          h('input', {
+            type: 'checkbox',
+            checked: this.diffOnlyMode,
+            onChange: (e) => {
+              this.diffOnlyMode = Boolean(e.target.checked);
+              this.renderCompareModalContent();
+            },
+          }),
+          h('span', null, 'Только отличия')
+        ),
+        h('span', { className: 'lvpp-small lvpp-muted' }, `В матрице: ${compared.length} из ${pinned.length}`)
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
+          onClick: async () => {
+            let added = 0;
+            for (const p of pinned) {
+              if (this.cart.slots.length >= MAX_CART_SLOTS) break;
+              const src = liveById.get(p.id) || p;
+              const slot = buildCartSlotFromItem(src, this.getMergedRawItems());
+              if (!slot) continue;
+              const prevLen = this.cart.slots.length;
+              this.cart = upsertCartSlot(this.cart, slot);
+              if (this.cart.slots.length > prevLen) added++;
+            }
+            await saveCart(this.cart);
+            this.updateBadges();
+            this.syncCartButtonsInDom();
+            this.activeCompareTab = 'cart';
+            this.renderCompareModalContent();
+            this.showToast(added > 0 ? `Добавлено в корзину ISOP: ${added}` : 'Все отложенные товары уже в корзине');
+          },
+        },
+        'Все в корзину 🛒'
+      )
+    );
+
+    const diffTable = h(
+      'div',
+      { className: 'lvpp-diff-wrap' },
+      h(
+        'table',
+        { className: 'lvpp-diff-table' },
+        h(
+          'thead',
+          null,
+          h(
+            'tr',
+            null,
+            h('th', { className: 'lvpp-diff-key' }, 'Параметр'),
+            enrichedCols.map(({ p }) => {
+              const thumbWrap = h(
+                'div',
+                { className: 'lvpp-thumb', style: { width: '44px', height: '44px' } },
+                p.image
+                  ? h('img', {
+                      src: p.image,
+                      alt: '',
+                      referrerPolicy: 'no-referrer',
+                      onError: () => mountChildren(thumbWrap, h('span', { className: 'lvpp-thumb-empty' }, '—')),
+                    })
+                  : h('span', { className: 'lvpp-thumb-empty' }, '—')
+              );
+              return h(
+                'th',
+                null,
+                h(
+                  'div',
+                  { className: 'lvpp-diff-head-card' },
+                  thumbWrap,
+                  h(
+                    'a',
+                    {
+                      className: 'lvpp-item-title lvpp-diff-title',
+                      href: p.url,
+                      target: '_blank',
+                      rel: 'nofollow noopener noreferrer',
+                      title: p.title,
+                    },
+                    p.title
+                  ),
+                  h(
+                    'div',
+                    { className: 'lvpp-diff-head-actions' },
+                    p.url
+                      ? h(
+                          'a',
+                          {
+                            className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
+                            href: p.url,
+                            target: '_blank',
+                            rel: 'nofollow noopener noreferrer',
+                          },
+                          'Перейти ↗'
+                        )
+                      : null,
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'lvpp-btn lvpp-btn-sm',
+                        title: 'Добавить в корзину ISOP',
+                        onClick: () => addSinglePinnedToCart(p),
+                      },
+                      '🛒'
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'lvpp-btn lvpp-btn-sm lvpp-btn-danger',
+                        title: 'Убрать из сравнения',
+                        onClick: () => removePinned(p.id),
+                      },
+                      '✕'
+                    )
+                  )
+                )
+              );
+            })
+          )
+        ),
+        h(
+          'tbody',
+          null,
+          visibleRows.map((row) =>
+            h(
+              'tr',
+              null,
+              h('th', { className: 'lvpp-diff-key', scope: 'row' }, row.label),
+              row.cells.map((cell) => h('td', { className: cell.isBest ? 'is-best' : '' }, cell.node))
+            )
+          )
+        )
+      )
+    );
+
+    const hiddenNote =
+      this.diffOnlyMode && hiddenRowsCount > 0
+        ? h('div', { className: 'lvpp-small lvpp-muted' }, `Скрыто ${hiddenRowsCount} совпадающих параметров.`)
+        : null;
+
+    const remainingSection =
+      remaining.length > 0
+        ? h(
+            'div',
+            { className: 'lvpp-field-group' },
+            h('div', { className: 'lvpp-field-label' }, `Ещё отложенные (${remaining.length}) — нажмите «Сравнить», чтобы заменить последний столбец:`),
+            remaining.map((p) =>
               h(
                 'div',
-                { style: { display: 'flex', gap: '4px', alignItems: 'center' } },
-                p.url
-                  ? h(
-                      'a',
-                      {
-                        className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
-                        href: p.url,
-                        target: '_blank',
-                        rel: 'nofollow noopener noreferrer',
-                      },
-                      'Перейти ↗'
-                    )
-                  : null,
+                { className: 'lvpp-compare-row' },
                 h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'lvpp-btn lvpp-btn-sm lvpp-btn-danger',
-                    title: 'Удалить из отложенных',
-                    onClick: async () => {
-                      this.settings.pinnedItems = this.settings.pinnedItems.filter((x) => x.id !== p.id);
-                      await this.persistSettings();
-                      this.updateBadges();
-                      this.openCompareModal();
-                      if (this.pageType === 'results') this.renderResultsList();
+                  'div',
+                  { className: 'lvpp-compare-info' },
+                  h('a', { className: 'lvpp-item-title', href: p.url, target: '_blank', rel: 'nofollow noopener noreferrer' }, p.title),
+                  h('div', { className: 'lvpp-small lvpp-muted' }, `${p.shop} · ${fmtPrice(effPriceOf(p))}`)
+                ),
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: '4px', alignItems: 'center' } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
+                      onClick: () => {
+                        const keepCount = Math.max(1, Math.min(3, this.diffSelectedIds.length - 1));
+                        const base = this.diffSelectedIds.slice(0, keepCount);
+                        base.push(p.id);
+                        this.diffSelectedIds = base;
+                        this.renderCompareModalContent();
+                      },
                     },
-                  },
-                  '✕'
+                    'Сравнить'
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'lvpp-btn lvpp-btn-sm lvpp-btn-danger',
+                      title: 'Удалить',
+                      onClick: () => removePinned(p.id),
+                    },
+                    '✕'
+                  )
                 )
               )
             )
-          );
-        })
+          )
+        : null;
+
+    mountChildren(body, controlsBar, diffTable, hiddenNote, remainingSection);
+  }
+
+  renderCompareCartTab(body) {
+    const slots = this.cart?.slots || [];
+
+    if (slots.length === 0) {
+      mountChildren(
+        body,
+        h(
+          'div',
+          { className: 'lvpp-empty' },
+          h('div', { style: { fontWeight: '700', color: 'var(--text)' } }, 'Корзина ISOP пока пуста'),
+          h(
+            'div',
+            { className: 'lvpp-small', style: { maxWidth: '520px' } },
+            'Добавьте от 2 до 8 товаров кнопкой 🛒 на карточках — оптимизатор ISOP посчитает самый дешёвый способ купить всё (с учётом доставки, порогов бесплатной доставки и Apkalpošanas maksa).'
+          )
+        )
       );
+      return;
     }
-    backdrop.classList.add('is-open');
+
+    const deliveryMode = this.getEffectiveDeliveryMode();
+    const isPickup = deliveryMode === 'pickup';
+    const cooldownSec = Math.max(0, Math.ceil((this.cartRefreshCooldownUntil - Date.now()) / 1000));
+
+    const toolbar = h(
+      'div',
+      { className: 'lvpp-cart-toolbar' },
+      h(
+        'div',
+        { className: 'lvpp-segmented', role: 'group', title: 'Режим доставки для расчёта ISOP' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `lvpp-seg-btn ${!isPickup ? 'is-active' : ''}`,
+            onClick: async () => {
+              this.settings.deliveryMode = 'courier';
+              if (this.settings.onlyPickup) this.settings.onlyPickup = false;
+              await this.persistSettings();
+              this.renderCompareModalContent();
+              if (this.pageType === 'results') this.refreshView();
+            },
+          },
+          '🚚 Курьер'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `lvpp-seg-btn ${isPickup ? 'is-active' : ''}`,
+            onClick: async () => {
+              this.settings.deliveryMode = 'pickup';
+              await this.persistSettings();
+              this.renderCompareModalContent();
+              if (this.pageType === 'results') this.refreshView();
+            },
+          },
+          '🏪 Самовывоз'
+        )
+      ),
+      h(
+        'div',
+        { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'lvpp-btn lvpp-btn-sm lvpp-btn-active',
+            id: 'lvpp-cart-refresh-btn',
+            disabled: this.cartRefreshBusy || cooldownSec > 0,
+            title: 'Обновить предложения для всех товаров корзины (по 1 странице на товар, свежие < 3 мин пропускаются)',
+            onClick: () => this.refreshCartPrices(),
+          },
+          this.cartRefreshBusy
+            ? 'Обновление…'
+            : cooldownSec > 0
+              ? `Обновить цены (${cooldownSec}с)`
+              : 'Обновить цены'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'lvpp-btn lvpp-btn-sm lvpp-btn-danger',
+            disabled: this.cartRefreshBusy,
+            onClick: async () => {
+              const backup = exportCartSnapshot(this.cart);
+              this.cart = await clearCart();
+              this.cartRefreshStatus = '';
+              this.updateBadges();
+              this.syncCartButtonsInDom();
+              this.renderCompareModalContent();
+              this.showToast(`Корзина очищена (${backup.slots.length})`, {
+                label: 'Отменить',
+                onClick: async () => {
+                  this.cart = await importCartSnapshot(backup);
+                  this.updateBadges();
+                  this.syncCartButtonsInDom();
+                  if (this.shadow?.getElementById('lvpp-compare-backdrop')?.classList.contains('is-open')) {
+                    this.renderCompareModalContent();
+                  }
+                },
+              });
+            },
+          },
+          'Очистить'
+        )
+      )
+    );
+
+    const statusLine = this.cartRefreshStatus
+      ? h('div', { className: 'lvpp-small lvpp-cart-status' }, this.cartRefreshStatus)
+      : null;
+
+    const slotsList = h(
+      'div',
+      { className: 'lvpp-cart-slots' },
+      slots.map((slot) => {
+        const thumbWrap = h(
+          'div',
+          { className: 'lvpp-thumb', style: { width: '36px', height: '36px' } },
+          slot.image
+            ? h('img', {
+                src: slot.image,
+                alt: '',
+                referrerPolicy: 'no-referrer',
+                onError: () => mountChildren(thumbWrap, h('span', { className: 'lvpp-thumb-empty' }, '—')),
+              })
+            : h('span', { className: 'lvpp-thumb-empty' }, '—')
+        );
+        return h(
+          'div',
+          { className: 'lvpp-cart-slot' },
+          thumbWrap,
+          h(
+            'div',
+            { className: 'lvpp-cart-slot-info' },
+            h('div', { className: 'lvpp-cart-slot-label', title: slot.label }, slot.label),
+            h(
+              'div',
+              { className: 'lvpp-small lvpp-muted' },
+              `${slot.offers.length} маг.`,
+              slot.anchorPrice != null ? ` · от ${fmtPrice(slot.anchorPrice)}` : '',
+              ` · ${formatRelativeAgeRu(slot.updatedAt)}`
+            )
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'lvpp-btn lvpp-btn-sm lvpp-btn-danger',
+              disabled: this.cartRefreshBusy,
+              title: 'Убрать из корзины',
+              onClick: async () => {
+                if (this.cartRefreshBusy) return;
+                this.cart = removeCartSlot(this.cart, slot.id);
+                await saveCart(this.cart);
+                this.updateBadges();
+                this.syncCartButtonsInDom();
+                this.renderCompareModalContent();
+              },
+            },
+            '✕'
+          )
+        );
+      })
+    );
+
+    const isopRes = solveBasketIsop(slots, {
+      pickupMode: isPickup,
+      blacklistedShops: this.bypassBlacklist ? [] : this.settings.blacklistedShops,
+      trustedShops: this.settings.trustedShops,
+      hideUsed: Boolean(this.settings.hideUsed),
+      onlyInStock: Boolean(this.settings.onlyInStock),
+      minRating: this.adapter.supportsRatings ? this.settings.minRating : 0,
+    });
+
+    const isHeuristic =
+      (isopRes.minTotal.feasible && !isopRes.minTotal.isExactOptimal) ||
+      (isopRes.trustedOnly.feasible && !isopRes.trustedOnly.isExactOptimal);
+    const metaLine = h(
+      'div',
+      { className: 'lvpp-small lvpp-muted lvpp-isop-meta' },
+      `Оптимизатор ISOP · товаров: ${isopRes.slotCount} · посчитано за ${isopRes.elapsedMs.toFixed(1)} мс`,
+      isHeuristic ? ' · быстрая эвристика' : ' · точный оптимум'
+    );
+
+    const renderPresetCard = (title, subtitle, preset, opts = {}) => {
+      const isBest = Boolean(opts.isBest && preset.feasible);
+      const savings = opts.savingsCents > 0 ? opts.savingsCents : 0;
+
+      if (!preset.feasible) {
+        let emptyReason = `Не удалось покрыть все товары (${preset.coveredCount}/${preset.totalSlots})`;
+        if (opts.kind === 'oneShop') {
+          emptyReason =
+            preset.coveredCount > 0
+              ? `Нет 1 магазина со всеми ${preset.totalSlots} товарами (макс. ${preset.coveredCount}/${preset.totalSlots}${preset.bestPartialShop ? ` — ${preset.bestPartialShop}` : ''})`
+              : `Нет 1 магазина со всеми ${preset.totalSlots} товарами`;
+        } else if (opts.kind === 'trustedOnly') {
+          emptyReason = `Не все товары найдены в доверенных магазинах (${preset.coveredCount}/${preset.totalSlots})`;
+        }
+        return h(
+          'div',
+          { className: 'lvpp-isop-card is-infeasible' },
+          h('div', { className: 'lvpp-isop-card-title' }, title),
+          subtitle ? h('div', { className: 'lvpp-small lvpp-muted' }, subtitle) : null,
+          h('div', { className: 'lvpp-small lvpp-muted', style: { marginTop: '8px' } }, emptyReason)
+        );
+      }
+
+      const breakdownBits = [
+        `Товары ${fmtPrice(preset.itemsCents / 100)}`,
+        `Доставка ${fmtPrice(preset.shippingCents / 100)}`,
+      ];
+      if (preset.serviceFeeCents > 0) {
+        breakdownBits.push(`Apkalp. ${fmtPrice(preset.serviceFeeCents / 100)}`);
+      }
+
+      return h(
+        'div',
+        { className: `lvpp-isop-card ${isBest ? 'is-best' : ''}` },
+        h(
+          'div',
+          { className: 'lvpp-isop-card-head' },
+          h(
+            'div',
+            null,
+            h('div', { className: 'lvpp-isop-card-title' }, title),
+            subtitle ? h('div', { className: 'lvpp-small lvpp-muted' }, subtitle) : null
+          ),
+          isBest ? h('span', { className: 'lvpp-badge lvpp-badge-green' }, 'Оптимум') : null
+        ),
+        h('div', { className: 'lvpp-isop-total' }, fmtPrice(preset.totalCents / 100)),
+        h('div', { className: 'lvpp-small lvpp-muted' }, `${breakdownBits.join(' + ')} · ${preset.shopCount} маг.`),
+        savings > 0
+          ? h(
+              'div',
+              { className: 'lvpp-isop-savings' },
+              `Выгода ${fmtPrice(savings / 100)} vs 1 магазин`
+            )
+          : null,
+        preset.hasUnknownDelivery
+          ? h('div', { className: 'lvpp-small lvpp-isop-unknown' }, '⚠ доставка уточняется у части магазинов')
+          : null,
+        h(
+          'div',
+          { className: 'lvpp-isop-shops' },
+          preset.shops.map((sh) => {
+            let shipText = '';
+            if (sh.usedPickup) {
+              shipText = sh.hasUnknownDelivery
+                ? 'самовывоз: уточняется'
+                : `самовывоз ${fmtPrice(sh.shippingCents / 100)}`;
+            } else if (sh.freeThresholdMet) {
+              shipText = `доставка 0,00\u00a0€ от порога ${fmtPrice(sh.freeThresholdCents / 100)}`;
+            } else if (sh.hasUnknownDelivery) {
+              shipText = '⚠ доставка уточняется';
+            } else {
+              shipText = `доставка ${fmtPrice(sh.shippingCents / 100)}`;
+            }
+            if (sh.serviceFeeCents > 0) {
+              shipText += ` · Apkalp. +${fmtPrice(sh.serviceFeeCents / 100)}`;
+            }
+
+            return h(
+              'div',
+              { className: 'lvpp-isop-shop-block' },
+              h(
+                'div',
+                { className: 'lvpp-isop-shop-head' },
+                h('strong', null, sh.shopLabel),
+                h('span', { className: 'lvpp-isop-shop-sub' }, fmtPrice(sh.subtotalCents / 100))
+              ),
+              h(
+                'div',
+                { className: `lvpp-small ${sh.hasUnknownDelivery ? 'lvpp-isop-unknown' : 'lvpp-muted'}` },
+                shipText
+              ),
+              h(
+                'div',
+                { className: 'lvpp-isop-items' },
+                sh.items.map((it) =>
+                  h(
+                    'div',
+                    { className: 'lvpp-isop-item-line' },
+                    it.url
+                      ? h(
+                          'a',
+                          {
+                            href: it.url,
+                            target: '_blank',
+                            rel: 'nofollow noopener noreferrer',
+                            title: it.title || it.slotLabel,
+                          },
+                          `${it.title || it.slotLabel} ↗`
+                        )
+                      : h('span', { title: it.title || it.slotLabel }, it.title || it.slotLabel),
+                    h('span', { className: 'lvpp-isop-item-price' }, fmtPrice(it.priceCents / 100))
+                  )
+                )
+              )
+            );
+          })
+        )
+      );
+    };
+
+    const presetsGrid = h(
+      'div',
+      { className: 'lvpp-isop-presets' },
+      renderPresetCard('1 магазин', 'Всё в одном заказе', isopRes.oneShop, { kind: 'oneShop' }),
+      renderPresetCard('Минимум Итого', 'Оптимальная комбинация магазинов', isopRes.minTotal, {
+        kind: 'minTotal',
+        isBest: true,
+        savingsCents: isopRes.minTotal.savingsVsOneShopCents || 0,
+      }),
+      renderPresetCard('Только доверенные', 'LV топ + рейтинг ≥ 4.0★', isopRes.trustedOnly, {
+        kind: 'trustedOnly',
+      })
+    );
+
+    mountChildren(body, toolbar, statusLine, slotsList, metaLine, presetsGrid);
   }
 
   openPtacModal(ptac, shopLabel, legalInfo = null) {
@@ -5641,10 +7770,21 @@ export class LvPriceProApp {
 
     const applyImportedJson = async (jsonText) => {
       try {
+        const imported = parseImportedBackupJson(jsonText || '');
         const rev = ++this.settingsRevision;
-        const saved = await saveSettings(parseImportedSettingsJson(jsonText || ''));
+        const saved = await saveSettings(imported.settings);
         if (rev === this.settingsRevision) {
           this.settings = saved;
+        }
+        const restoredParts = ['настройки'];
+        if (imported.cart) {
+          this.cart = await importCartSnapshot(imported.cart);
+          restoredParts.push(`корзина (${this.cart.slots.length})`);
+        }
+        if (imported.omnibus) {
+          const omni = await importOmnibusSnapshot(imported.omnibus);
+          const skuCnt = Object.keys(omni?.skus || {}).length;
+          restoredParts.push(`история цен (${skuCnt} SKU)`);
         }
         syncBootCache(this.settings.enabled, this.settings.theme);
         this.hostEl.setAttribute('data-theme', this.settings.theme || 'dark');
@@ -5653,10 +7793,26 @@ export class LvPriceProApp {
           this.disableOverlay();
           return;
         }
+        if (
+          !this.settings.metaSearchEnabled &&
+          (this.secondaryRawItems.length > 0 || this.secondaryState !== 'off')
+        ) {
+          this.stopSecondaryMetaSearch({ clearData: true });
+          this.secondaryRawItems = [];
+          this.syncCombinedRawItems();
+        } else if (
+          this.pageType === 'results' &&
+          this.settings.metaSearchEnabled &&
+          this.metaCaps.canCrossOriginMetaFetch &&
+          this.baseQuery &&
+          this.secondaryState === 'off'
+        ) {
+          this.maybeStartSecondaryMetaSearch({ userInitiated: true });
+        }
         this.openSettingsModal();
         if (this.pageType === 'results') this.refreshView();
         else this.updateBadges();
-        this.showToast('Настройки и ЧС успешно импортированы');
+        this.showToast(`Импортировано: ${restoredParts.join(', ')}`, null, 5000);
       } catch (err) {
         this.showToast(`Ошибка импорта: ${err.message}`);
       }
@@ -5802,6 +7958,8 @@ export class LvPriceProApp {
     };
 
     const trustedSummary = h('summary', null, `Избранные локальные сети (${this.settings.trustedShops.length})`);
+    const omniStats = getOmnibusStats();
+    const omniKb = (omniStats.approxBytes / 1024).toFixed(1);
 
     refreshBlacklistSection();
     refreshSavedSearchesSection();
@@ -6006,7 +8164,17 @@ export class LvPriceProApp {
       h(
         'div',
         { className: 'lvpp-field-group' },
-        h('div', { className: 'lvpp-field-label' }, 'Экспорт / Импорт настроек и ЧС (перенос между ПК и телефоном)'),
+        h('div', { className: 'lvpp-field-label' }, 'Резервная копия v2 (экспорт / импорт между ПК и телефоном)'),
+        h(
+          'div',
+          { className: 'lvpp-small lvpp-muted' },
+          `История цен 30д: ${omniStats.skuCount} SKU (~${omniKb} КБ) · В корзине ISOP: ${this.cart.slots.length} поз.`
+        ),
+        h(
+          'div',
+          { className: 'lvpp-small lvpp-muted' },
+          'Backup v2 сохраняет настройки, чёрный список, ISOP-корзину и 30-дневную историю цен в одном JSON.'
+        ),
         importFileInput,
         h(
           'div',
@@ -6017,10 +8185,13 @@ export class LvPriceProApp {
               type: 'button',
               className: 'lvpp-btn lvpp-btn-sm',
               onClick: async () => {
-                const json = exportSettingsJson(this.settings);
+                const json = exportSettingsJson(this.settings, {
+                  cart: exportCartSnapshot(this.cart),
+                  omnibus: exportOmnibusSnapshot(),
+                });
                 try {
                   await navigator.clipboard.writeText(json);
-                  this.showToast('JSON скопирован в буфер обмена');
+                  this.showToast('JSON (Backup v2) скопирован в буфер обмена');
                 } catch {
                   importBox.style.display = 'flex';
                   importTextarea.value = json;
@@ -6037,12 +8208,15 @@ export class LvPriceProApp {
               type: 'button',
               className: 'lvpp-btn lvpp-btn-sm',
               onClick: () => {
-                const json = exportSettingsJson(this.settings);
+                const json = exportSettingsJson(this.settings, {
+                  cart: exportCartSnapshot(this.cart),
+                  omnibus: exportOmnibusSnapshot(),
+                });
                 const blob = new Blob([json], { type: 'application/json' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
-                a.download = 'lv-price-pro-settings.json';
+                a.download = 'lv-price-pro-backup-v2.json';
                 a.style.display = 'none';
                 this.shadow.appendChild(a);
                 a.click();

@@ -157,7 +157,7 @@ function getLocalStorageAdapter() {
   };
 }
 
-function resolveBackend() {
+export function resolveStorageBackend() {
   // Check GM first so a malicious/noisy page script cannot spoof window.browser/window.chrome in userscript mode
   return getGMStorage() || getBrowserStorage() || getLocalStorageAdapter();
 }
@@ -217,6 +217,8 @@ function sanitizePinnedItems(arr) {
       freeShippingThreshold: freeThresh != null && Number.isFinite(freeThresh) && freeThresh > 0 ? freeThresh : null,
       pickupAvailable: Boolean(raw.pickupAvailable),
       pickupFee: pFee != null && Number.isFinite(pFee) && pFee >= 0 ? pFee : null,
+      isUsed: Boolean(raw.isUsed),
+      isVatZero: Boolean(raw.isVatZero),
       url: sanitizeHttpUrl(raw.url, true),
       image: sanitizeHttpUrl(raw.image, true),
       savedAt: Number.isFinite(Number(raw.savedAt)) ? Number(raw.savedAt) : Date.now(),
@@ -347,6 +349,7 @@ export function mergeSettings(loaded) {
     hidePtacListed: boolOr(src.hidePtacListed, DEFAULT_SETTINGS.hidePtacListed),
     onlyPickup: boolOr(src.onlyPickup, DEFAULT_SETTINGS.onlyPickup),
     hoverZoom: boolOr(src.hoverZoom, DEFAULT_SETTINGS.hoverZoom),
+    metaSearchEnabled: boolOr(src.metaSearchEnabled, DEFAULT_SETTINGS.metaSearchEnabled ?? false),
     onlyTrustedShops: boolOr(src.onlyTrustedShops, DEFAULT_SETTINGS.onlyTrustedShops),
     onlyInStock: boolOr(src.onlyInStock, DEFAULT_SETTINGS.onlyInStock),
     minRating:
@@ -408,7 +411,7 @@ function consumeSelfEcho(nextJson) {
 }
 
 export async function loadSettings() {
-  const backend = resolveBackend();
+  const backend = resolveStorageBackend();
   const data = await backend.get(STORAGE_KEY);
   const merged = mergeSettings(data);
   lastKnownJson = JSON.stringify(merged);
@@ -427,7 +430,7 @@ export function saveSettings(settings) {
   recordLocalSnapshot(snapshotJson);
   localWriteInFlight++;
 
-  const backend = resolveBackend();
+  const backend = resolveStorageBackend();
   const task = writeQueue
     .then(() => backend.set(STORAGE_KEY, clean))
     .then(() => {
@@ -448,7 +451,7 @@ export function saveSettings(settings) {
  */
 export function onSettingsChanged(callback) {
   const unsubs = [];
-  const backend = resolveBackend();
+  const backend = resolveStorageBackend();
 
   if (backend.kind === 'gm') {
     try {
@@ -570,30 +573,60 @@ export function onSettingsChanged(callback) {
   return () => unsubs.forEach((fn) => fn());
 }
 
-export function exportSettingsJson(settings) {
+export function exportSettingsJson(settings, extra = null) {
+  const hasExtra = isPlainObject(extra);
   const payload = {
-    _format: 'lv-price-pro-settings',
-    _version: 1,
+    _format: 'lv-price-pro-backup',
+    _version: 2,
     exportedAt: new Date().toISOString(),
     settings: mergeSettings(settings),
+    cart: hasExtra && isPlainObject(extra.cart) ? extra.cart : null,
+    omnibus: hasExtra && isPlainObject(extra.omnibus) ? extra.omnibus : null,
   };
   return JSON.stringify(payload, null, 2);
 }
 
-export function parseImportedSettingsJson(jsonText) {
-  if (typeof jsonText !== 'string' || jsonText.length > 512 * 1024) {
+export function parseImportedBackupJson(jsonText) {
+  if (typeof jsonText !== 'string' || jsonText.length > 1536 * 1024) {
     throw new Error('Файл настроек слишком большой или повреждён');
   }
   const parsed = JSON.parse(jsonText);
   if (
     isPlainObject(parsed) &&
-    (parsed._format === 'lv-price-pro-settings' || parsed._format === 'lv-price-pro-backup') &&
+    parsed._format === 'lv-price-pro-backup' &&
     isPlainObject(parsed.settings)
   ) {
-    return mergeSettings(parsed.settings);
+    const version = parsed._version === 2 ? 2 : 1;
+    return {
+      version,
+      settings: mergeSettings(parsed.settings),
+      cart: isPlainObject(parsed.cart) ? parsed.cart : null,
+      omnibus: isPlainObject(parsed.omnibus) ? parsed.omnibus : null,
+    };
+  }
+  if (
+    isPlainObject(parsed) &&
+    parsed._format === 'lv-price-pro-settings' &&
+    isPlainObject(parsed.settings)
+  ) {
+    return {
+      version: 1,
+      settings: mergeSettings(parsed.settings),
+      cart: null,
+      omnibus: null,
+    };
   }
   if (isPlainObject(parsed) && ('blacklistedShops' in parsed || 'viewMode' in parsed || 'accessoryStopwords' in parsed)) {
-    return mergeSettings(parsed);
+    return {
+      version: 1,
+      settings: mergeSettings(parsed),
+      cart: null,
+      omnibus: null,
+    };
   }
   throw new Error('Неверный формат файла настроек');
+}
+
+export function parseImportedSettingsJson(jsonText) {
+  return parseImportedBackupJson(jsonText).settings;
 }

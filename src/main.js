@@ -8,6 +8,7 @@ import { parseWithFallback } from './adapters/fallbackParser.js';
 import { detectAdapter } from './adapters/index.js';
 import { closeCfResources, tryHandleVerifyPopupReturn } from './core/cfVerify.js';
 import { closeFetchGateResources } from './core/fetchGate.js';
+import { flushOmnibusNow } from './core/omnibusStore.js';
 import { hasBlockingConsentOverlay, isChallengeDocument } from './core/safety.js';
 import { LvPriceProApp } from './ui/app.js';
 import { STYLES_CSS } from './ui/styles.inline.js';
@@ -36,6 +37,7 @@ function bindLifecycle() {
   lifecycleBound = true;
   // Use pagehide (NEVER unload) to preserve BFCache eligibility on Safari iOS & Firefox Android
   window.addEventListener('pagehide', () => {
+    flushOmnibusNow();
     closeFetchGateResources();
     closeCfResources();
   });

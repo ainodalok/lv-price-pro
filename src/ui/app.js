@@ -28,9 +28,9 @@ import {
 import {
   canUseDesktopVerifyPopup,
   clearCfSnapshot,
-  consumeCfSnapshot,
   openVerifyPopup,
   peekCfPointer,
+  peekCfSnapshot,
   saveCfSnapshot,
 } from '../core/cfVerify.js';
 import { checkVariantVeto } from '../core/entityResolver.js';
@@ -635,7 +635,7 @@ export class LvPriceProApp {
       loadOmnibus(),
       loadCart(),
       this.pageType === 'results'
-        ? consumeCfSnapshot(this.adapter.id, this.urlObj, this.baseQuery)
+        ? peekCfSnapshot(this.adapter.id, this.urlObj, this.baseQuery)
         : Promise.resolve(null),
     ]);
 
@@ -848,6 +848,11 @@ export class LvPriceProApp {
       this.enableOverlay();
     } else {
       this.disableOverlay();
+    }
+
+    // Clear CF resume snapshot ONLY after overlay mount succeeded without throwing!
+    if (resumeSnap) {
+      clearCfSnapshot(resumeSnap.id || null).catch(() => {});
     }
   }
 
@@ -2440,15 +2445,15 @@ export class LvPriceProApp {
     });
 
     // Rating filter
-    this.shadow.getElementById('lvpp-rating-seg')?.addEventListener('click', async (e) => {
+    this.shadow.getElementById('lvpp-rating-seg')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-min-rating]');
       if (!btn) return;
       this.settings.minRating = Number(btn.getAttribute('data-min-rating')) || 0;
       this.flushStagedSilently();
-      await this.persistSettings();
       this.syncShellControls();
       this.currentPage = 1;
       this.refreshView();
+      this.persistSettings().catch(() => {});
     });
 
     // Shop search input & reset
@@ -2570,28 +2575,28 @@ export class LvPriceProApp {
     });
 
     // Toolbar controls: perPage, sort, viewMode
-    this.shadow.getElementById('lvpp-perpage-select')?.addEventListener('change', async (e) => {
+    this.shadow.getElementById('lvpp-perpage-select')?.addEventListener('change', (e) => {
       this.settings.perPage = Number(e.target.value);
       this.currentPage = 1;
-      await this.persistSettings();
       this.refreshView();
+      this.persistSettings().catch(() => {});
     });
 
-    this.shadow.getElementById('lvpp-sort-select')?.addEventListener('change', async (e) => {
+    this.shadow.getElementById('lvpp-sort-select')?.addEventListener('change', (e) => {
       this.settings.sortBy = e.target.value;
       this.flushStagedSilently();
       this.currentPage = 1;
-      await this.persistSettings();
       this.refreshView();
+      this.persistSettings().catch(() => {});
     });
 
-    this.shadow.getElementById('lvpp-view-seg')?.addEventListener('click', async (e) => {
+    this.shadow.getElementById('lvpp-view-seg')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-view]');
       if (!btn) return;
       this.settings.viewMode = btn.getAttribute('data-view');
-      await this.persistSettings();
       this.syncShellControls();
       this.renderResultsList();
+      this.persistSettings().catch(() => {});
     });
 
     // Track user interactions inside results container for Zero-CLS StagingBuffer
@@ -2737,8 +2742,8 @@ export class LvPriceProApp {
         this.settings.deliveryMode = this.settings.deliveryMode === 'pickup' ? 'courier' : 'pickup';
         this.flushStagedSilently();
         this.currentPage = 1;
-        await this.persistSettings();
         this.refreshView();
+        this.persistSettings().catch(() => {});
         return;
       }
       const chip = e.target.closest('[data-toggle-setting]');
@@ -2748,17 +2753,17 @@ export class LvPriceProApp {
       if (key === 'groupByModel') this.expandedModelGroups.clear();
       this.flushStagedSilently();
       this.currentPage = 1;
-      await this.persistSettings();
       this.refreshView();
+      this.persistSettings().catch(() => {});
     });
-    this.shadow.getElementById('lvpp-chips-mount')?.addEventListener('change', async (e) => {
+    this.shadow.getElementById('lvpp-chips-mount')?.addEventListener('change', (e) => {
       if (e.target.id === 'lvpp-maxpershop-select') {
         this.settings.maxPerShop = Number(e.target.value) || 0;
         this.expandedShopExtras.clear();
         this.flushStagedSilently();
         this.currentPage = 1;
-        await this.persistSettings();
         this.refreshView();
+        this.persistSettings().catch(() => {});
       }
     });
   }
@@ -3421,7 +3426,7 @@ export class LvPriceProApp {
     const desktopPopup = canUseDesktopVerifyPopup();
     const whereText = w.pageNum ? `на стр. ${w.pageNum}` : 'при загрузке';
     const rawMsg = String(w.message || '');
-    const friendlyMsg = /permission denied|access property|failed to fetch|networkerror/i.test(rawMsg)
+    const friendlyMsg = /permission denied|access property|not allowed|xraywrapper|cross-origin|failed to fetch|networkerror/i.test(rawMsg)
       ? `Не удалось загрузить страницу ${whereText}`
       : rawMsg;
     const title = isChallenge
@@ -3624,16 +3629,20 @@ export class LvPriceProApp {
     let pagesSinceRender = 0;
     let coalescedItems = [];
 
-    const checkAutoMerge = (items, pageNum) =>
-      this.stagingBuffer.shouldAutoMerge({
+    const checkAutoMerge = (items, pageNum) => {
+      const zoomOpen = Boolean(this.zoom?.isOpen?.());
+      const scrollY = window.scrollY || 0;
+      if (userInitiated && !zoomOpen && scrollY <= 360) return true;
+      return this.stagingBuffer.shouldAutoMerge({
         incomingItems: items,
         committedItems: this.lastPipeline?.items || this.rawItems,
         sortBy: this.settings.sortBy,
-        scrollY: window.scrollY || 0,
-        zoomOpen: Boolean(this.zoom?.isOpen?.()),
+        scrollY,
+        zoomOpen,
         pageNum,
         source: 'primary',
       });
+    };
 
     const flushCoalesced = (pageNum = 99) => {
       clearTimeout(this.coalesceTimer);

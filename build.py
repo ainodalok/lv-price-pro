@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 # Mozilla AMO enforces a strict 45-char limit on manifest.json "name"
 EXTENSION_NAME = "LV Price Pro — Salidzini & KurPirkt"

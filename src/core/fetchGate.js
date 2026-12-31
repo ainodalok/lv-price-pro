@@ -5,7 +5,7 @@
 // - BFCache safe: zero unload listeners; closeFetchGateResources() closes IDB & BroadcastChannel on pagehide
 
 const CACHE_DB_NAME = 'lvpp_cache_db';
-const CACHE_DB_VERSION = 1;
+const CACHE_DB_VERSION = 2;
 const CACHE_STORE_NAME = 'parsed_cache';
 const CACHE_INDEX_ACCESS = 'by_access';
 const IDB_MAX_ENTRIES = 80;
@@ -180,6 +180,36 @@ function notifyStatusSubscribers(hostKey, st) {
   }
 }
 
+function toPageRecord(obj) {
+  if (typeof cloneInto === 'function' && typeof window !== 'undefined') {
+    try {
+      return cloneInto(obj, window);
+    } catch {
+      // fall through
+    }
+  }
+  return obj;
+}
+
+function parseChannelMessage(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object') {
+    try {
+      return JSON.parse(JSON.stringify(raw));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function ensureGateChannel() {
   if (gateChannel || gateChannelDisabled) return gateChannel;
   if (typeof BroadcastChannel !== 'function') {
@@ -189,7 +219,7 @@ function ensureGateChannel() {
   try {
     gateChannel = new BroadcastChannel(GATE_CHANNEL_NAME);
     gateChannel.onmessage = (event) => {
-      const msg = event?.data;
+      const msg = parseChannelMessage(event?.data);
       if (!msg || !msg.hostKey) return;
       if (msg.type === 'clear_cooldown') {
         const { hostKey, st } = getOrCreateHostState(msg.hostKey);
@@ -237,18 +267,20 @@ function broadcastHostState(hostKey, st) {
   const ch = ensureGateChannel();
   if (!ch) return;
   try {
-    ch.postMessage({
-      type: 'gate_state',
-      hostKey,
-      state: {
-        ewmaRttMs: st.ewmaRttMs,
-        lastRequestEndTs: st.lastRequestEndTs,
-        cooldownUntilTs: st.cooldownUntilTs,
-        gentleModeUntilTs: st.gentleModeUntilTs,
-        challengeTimestamps: st.challengeTimestamps.slice(-10),
-        consecutiveErrors: st.consecutiveErrors,
-      },
-    });
+    ch.postMessage(
+      JSON.stringify({
+        type: 'gate_state',
+        hostKey,
+        state: {
+          ewmaRttMs: st.ewmaRttMs,
+          lastRequestEndTs: st.lastRequestEndTs,
+          cooldownUntilTs: st.cooldownUntilTs,
+          gentleModeUntilTs: st.gentleModeUntilTs,
+          challengeTimestamps: st.challengeTimestamps.slice(-10),
+          consecutiveErrors: st.consecutiveErrors,
+        },
+      })
+    );
   } catch {
     // ignore channel closed / serialization errors
   }
@@ -303,12 +335,19 @@ function openCacheDb() {
     };
     try {
       const req = indexedDB.open(CACHE_DB_NAME, CACHE_DB_VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (ev) => {
         try {
           const db = req.result;
+          let store;
           if (!db.objectStoreNames.contains(CACHE_STORE_NAME)) {
-            const store = db.createObjectStore(CACHE_STORE_NAME, { keyPath: 'key' });
+            store = db.createObjectStore(CACHE_STORE_NAME, { keyPath: 'key' });
             store.createIndex(CACHE_INDEX_ACCESS, 'lastAccessTs', { unique: false });
+          } else {
+            store = req.transaction.objectStore(CACHE_STORE_NAME);
+            // Clear legacy v1 structured-cloned objects that become Firefox XrayWrappers on read
+            if ((ev?.oldVersion || 0) < 2) {
+              store.clear();
+            }
           }
         } catch {
           // ignore
@@ -416,8 +455,8 @@ export async function getCachedPage(cacheKey, maxAgeMs = DEFAULT_TTL_MS) {
           return;
         }
         const now = Date.now();
-        if (now - Number(rec.ts || 0) > ttl) {
-          // Lazily remove expired entry
+        if (now - Number(rec.ts || 0) > ttl || typeof rec.json !== 'string') {
+          // Remove expired or legacy non-JSON entry (prevents Firefox XrayWrapper leaks)
           try {
             const delTx = db.transaction(CACHE_STORE_NAME, 'readwrite');
             delTx.objectStore(CACHE_STORE_NAME).delete(cacheKey);
@@ -428,14 +467,28 @@ export async function getCachedPage(cacheKey, maxAgeMs = DEFAULT_TTL_MS) {
           resolve(null);
           return;
         }
-        // Lazily refresh LRU timestamp
+        let parsedVal = null;
+        try {
+          parsedVal = JSON.parse(rec.json);
+        } catch {
+          resolve(memGet(cacheKey, ttl));
+          return;
+        }
+        // Lazily refresh LRU timestamp using a primitive-only record (never spread XrayWrapper)
         try {
           const touchTx = db.transaction(CACHE_STORE_NAME, 'readwrite');
-          touchTx.objectStore(CACHE_STORE_NAME).put({ ...rec, lastAccessTs: now });
+          touchTx.objectStore(CACHE_STORE_NAME).put(
+            toPageRecord({
+              key: cacheKey,
+              ts: Number(rec.ts) || now,
+              lastAccessTs: now,
+              json: rec.json,
+            })
+          );
         } catch {
           // ignore
         }
-        resolve(rec.value);
+        resolve(parsedVal);
       };
       req.onerror = () => {
         resolve(memGet(cacheKey, ttl));
@@ -458,9 +511,10 @@ export async function putCachedPage(cacheKey, value) {
   return new Promise((resolve) => {
     try {
       const now = Date.now();
+      const json = JSON.stringify(value);
       const tx = db.transaction(CACHE_STORE_NAME, 'readwrite');
       const store = tx.objectStore(CACHE_STORE_NAME);
-      store.put({ key: cacheKey, ts: now, lastAccessTs: now, value });
+      store.put(toPageRecord({ key: cacheKey, ts: now, lastAccessTs: now, json }));
       tx.oncomplete = () => {
         pruneIdbCache(db);
         resolve();
@@ -780,7 +834,7 @@ export function clearHostCooldown(hostKey) {
   const ch = ensureGateChannel();
   if (ch) {
     try {
-      ch.postMessage({ type: 'clear_cooldown', hostKey: resolved });
+      ch.postMessage(JSON.stringify({ type: 'clear_cooldown', hostKey: resolved }));
     } catch {
       // ignore
     }

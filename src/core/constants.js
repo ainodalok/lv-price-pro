@@ -1,6 +1,6 @@
 // Default settings, presets, accessory rules, and unit constants
 
-export const APP_VERSION = '2.0.1';
+export const APP_VERSION = '2.0.2';
 export const RULES_VERSION = 4;
 export const STORAGE_KEY = 'lv_price_pro_v1';
 export const HASH_PREFIX = 'lvpp=';

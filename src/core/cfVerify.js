@@ -9,7 +9,7 @@ import { isChallengeDocument } from './safety.js';
 const VERIFY_WINDOW_PREFIX = 'lvpp_cf_verify_';
 const CF_CHANNEL_NAME = 'lvpp_cf_v1';
 const RUNTIME_DB_NAME = 'lvpp_runtime_db';
-const RUNTIME_DB_VERSION = 1;
+const RUNTIME_DB_VERSION = 2;
 const SNAPSHOT_STORE_NAME = 'cf_snapshots';
 const SNAPSHOT_TTL_MS = 15 * 60 * 1000;
 const CF_PTR_KEY = 'lvpp_cf_ptr_v2';
@@ -19,6 +19,36 @@ const activeChannels = new Set();
 let runtimeDb = null;
 let runtimeDbPromise = null;
 let runtimeDbDisabled = false;
+
+function toPageRecord(obj) {
+  if (typeof cloneInto === 'function' && typeof window !== 'undefined') {
+    try {
+      return cloneInto(obj, window);
+    } catch {
+      // fall through
+    }
+  }
+  return obj;
+}
+
+function parseChannelMessage(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object') {
+    try {
+      return JSON.parse(JSON.stringify(raw));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 function generateNonce() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -101,7 +131,7 @@ export function openVerifyPopup(targetUrl, siteId, { onCleared, onManualClose, o
       activeChannels.add(bc);
       bc.onmessage = (event) => {
         if (settled) return;
-        const msg = event?.data;
+        const msg = parseChannelMessage(event?.data);
         if (!msg || msg.type !== 'cf_cleared' || msg.nonce !== nonce) return;
         if (siteId && msg.site && msg.site !== siteId) return;
         settled = true;
@@ -260,13 +290,15 @@ export function tryHandleVerifyPopupReturn(adapter, doc, urlObj) {
     let bc = null;
     try {
       bc = new BroadcastChannel(CF_CHANNEL_NAME);
-      bc.postMessage({
-        type: 'cf_cleared',
-        nonce,
-        site: adapter?.id || '',
-        finalUrl: finalHref,
-        parsed,
-      });
+      bc.postMessage(
+        JSON.stringify({
+          type: 'cf_cleared',
+          nonce,
+          site: adapter?.id || '',
+          finalUrl: finalHref,
+          parsed,
+        })
+      );
     } catch {
       // ignore
     } finally {
@@ -312,11 +344,14 @@ function openRuntimeDb() {
     };
     try {
       const req = indexedDB.open(RUNTIME_DB_NAME, RUNTIME_DB_VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (ev) => {
         try {
           const db = req.result;
           if (!db.objectStoreNames.contains(SNAPSHOT_STORE_NAME)) {
             db.createObjectStore(SNAPSHOT_STORE_NAME, { keyPath: 'id' });
+          } else if ((ev?.oldVersion || 0) < 2) {
+            // Clear legacy v1 structured-cloned snapshots that become Firefox XrayWrappers on read
+            req.transaction.objectStore(SNAPSHOT_STORE_NAME).clear();
           }
         } catch {
           // ignore
@@ -426,8 +461,9 @@ export async function saveCfSnapshot(payload) {
   if (db) {
     savedToIdb = await new Promise((resolve) => {
       try {
+        const json = JSON.stringify(record);
         const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readwrite');
-        tx.objectStore(SNAPSHOT_STORE_NAME).put(record);
+        tx.objectStore(SNAPSHOT_STORE_NAME).put(toPageRecord({ id, ts, json }));
         tx.oncomplete = () => {
           pruneExpiredSnapshots(db);
           resolve(true);
@@ -505,7 +541,27 @@ function loadSnapshotFromIdb(id) {
       try {
         const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readonly');
         const req = tx.objectStore(SNAPSHOT_STORE_NAME).get(id);
-        req.onsuccess = () => resolve(req.result || null);
+        req.onsuccess = () => {
+          const rec = req.result;
+          if (!rec) {
+            resolve(null);
+            return;
+          }
+          if (typeof rec.json === 'string') {
+            try {
+              resolve(JSON.parse(rec.json));
+            } catch {
+              resolve(null);
+            }
+            return;
+          }
+          // Legacy v1 record: deep-clone into content-script compartment so zero Firefox XrayWrappers escape
+          try {
+            resolve(JSON.parse(JSON.stringify(rec)));
+          } catch {
+            resolve(null);
+          }
+        };
         req.onerror = () => resolve(null);
       } catch {
         resolve(null);
@@ -572,7 +628,7 @@ function matchesSnapshotTarget(snap, currentUrlObj, currentQuery) {
   return false;
 }
 
-export async function consumeCfSnapshot(siteId, currentUrlObj, currentQuery) {
+export async function peekCfSnapshot(siteId, currentUrlObj, currentQuery) {
   const ptr = peekCfPointer();
   let snap = null;
 
@@ -604,7 +660,13 @@ export async function consumeCfSnapshot(siteId, currentUrlObj, currentQuery) {
     return null;
   }
 
-  await clearCfSnapshot(snap.id || ptr?.id);
+  return snap;
+}
+
+export async function consumeCfSnapshot(siteId, currentUrlObj, currentQuery) {
+  const snap = await peekCfSnapshot(siteId, currentUrlObj, currentQuery);
+  if (!snap) return null;
+  await clearCfSnapshot(snap.id || peekCfPointer()?.id || null);
   return snap;
 }
 

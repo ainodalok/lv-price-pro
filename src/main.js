@@ -37,7 +37,11 @@ function bindLifecycle() {
   lifecycleBound = true;
   // Use pagehide (NEVER unload) to preserve BFCache eligibility on Safari iOS & Firefox Android
   window.addEventListener('pagehide', () => {
-    flushOmnibusNow();
+    try {
+      Promise.resolve(flushOmnibusNow()).catch(() => {});
+    } catch {
+      // ignore
+    }
     closeFetchGateResources();
     closeCfResources();
   });

@@ -2,7 +2,7 @@
 // Do not hand-edit; run `python scripts/sync_ptac.py` to refresh.
 
 export const PTAC_SNAPSHOT = {
-  "snapshotDate": "2026-12-30",
+  "snapshotDate": "2027-01-01",
   "sources": {
     "suspiciousUrl": "https://data.gov.lv/dati/lv/dataset/aizdomigie-interneta-un-sazinas-objekti",
     "blacklistUrl": "https://data.gov.lv/dati/lv/dataset/melnais-saraksts",
